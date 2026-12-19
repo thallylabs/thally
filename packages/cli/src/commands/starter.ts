@@ -20,7 +20,9 @@ function formatPaths(label: string, paths: readonly string[]): string[] {
 
 /** Render the complete review surface before an update can be applied. */
 export function formatStarterUpdateResult(result: StarterUpdateResult): string {
-  if (result.isUpToDate) {
+  const review = result.plan.ownerReviewPaths ?? []
+  const refresh = result.plan.pristineRefreshPaths ?? []
+  if (result.isUpToDate && !review.length) {
     return `\n  Starter release ${result.targetRelease.starterVersion} is already current.\n\n`
   }
   const lines = [
@@ -36,16 +38,36 @@ export function formatStarterUpdateResult(result: StarterUpdateResult): string {
     ...formatPaths('Delete', result.plan.deletePaths),
     ...formatPaths('Conflicts', result.plan.conflictPaths),
     ...formatPaths('Manual review', result.plan.manualReviewPaths),
-    ...formatPaths('Refreshed owner files (unchanged since your last release)', result.plan.pristineRefreshPaths ?? []),
-    ...formatPaths('Owner files changed upstream (you edited these; review and copy changes manually)', result.plan.ownerReviewPaths ?? []),
+    ...formatPaths(result.applied ? 'Refreshed owner files' : 'Planned owner file refreshes', refresh),
+    ...formatPaths('Owner files requiring review (different or missing)', review),
     '',
   ]
-  if (result.applied) {
+  if (review.length) {
+    const { repository, commitSha } = result.targetRelease.source
+    lines.push(
+      '  No files changed. The recorded release cannot prove these files are safe to replace.',
+      '  Compare your tracked files with the pinned starter from the project root:',
+      `    git fetch --no-tags https://github.com/${repository}.git ${commitSha}`,
+      `    git diff -R FETCH_HEAD -- ${review.map(path => "'" + path.replaceAll("'", "'\\''") + "'").join(' ')}`,
+      '  Check untracked files separately. Review the upstream copies here:',
+      ...review.map(path => `    https://github.com/${repository}/blob/${commitSha}/${path.split('/').map(encodeURIComponent).join('/')}`),
+      '  Keep a copy of your customizations. Reconcile the listed files on a branch,',
+      '  rerun the update, then review and test the combined diff before merging.', '',
+    )
+  } else if (result.applied) {
     lines.push('  Starter update applied and provenance advanced.', '')
   } else if (result.plan.conflictPaths.length > 0) {
     lines.push('  Dry run only. Resolve conflicts before applying.', '')
   } else {
     lines.push('  Dry run only. Review the plan, then run "thally starter update --apply".', '')
+  }
+  if (refresh.some(path => path.startsWith('.github/workflows/'))) {
+    lines.push(
+      '  Publishing this update requires permission to write GitHub workflows.',
+      '  If the weekly push fails, run "thally starter update --apply --require-complete"',
+      '  on a local branch with the latest CLI. Review the full diff, push with an',
+      '  authorized account and confirm the pull request passes CI before merging.', '',
+    )
   }
   return lines.join('\n')
 }
@@ -68,5 +90,5 @@ export async function runStarterCommand(args: ParsedArgs): Promise<number> {
     confirmed: apply,
   })
   process.stdout.write(formatStarterUpdateResult(result))
-  return result.plan.conflictPaths.length > 0 ? 1 : 0
+  return result.plan.conflictPaths.length || result.plan.ownerReviewPaths?.length ? 1 : 0
 }

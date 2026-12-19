@@ -4,8 +4,8 @@
  * The ownership contract comes from the pinned starter archive's
  * `starter-release.json`. Automatic updates touch only framework-eligible files
  * that still match the recorded old starter or have disjoint exact source edits.
- * Owner paths are never mutated; manual-review files join the transaction only
- * after a separate safe merge. Merged bytes stay inside the apply transaction.
+ * Only exact, pristine owner files opted into by the next release may join
+ * the transaction. Manual-review files require a separate safe merge.
  */
 
 import { createHash } from 'node:crypto'
@@ -15,6 +15,7 @@ export { isStarterSourceMergePath, mergeStarterSourceContents, STARTER_SOURCE_ME
 import {
   copyFileSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -24,7 +25,7 @@ import {
   writeFileSync,
   rmSync,
 } from 'node:fs'
-import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 
 import {
   STABLE_SCAFFOLD_RELEASE,
@@ -54,7 +55,7 @@ export interface StarterRuntimeSyncPlan {
   targetPreconditions: Record<string, StarterTargetPrecondition>
   /** Pristine owner files refreshed from the target starter (pristineRefreshEligible). */
   pristineRefreshPaths?: string[]
-  /** Owner files the starter changed but the customer edited: reported, never written. */
+  /** Opted-in files outside the proven baseline, including deletions and stale CI. */
   ownerReviewPaths?: string[]
 }
 
@@ -72,15 +73,17 @@ export interface StarterApplyProvenance {
 export interface ApplyStarterRuntimeSyncOptions {
   /** Explicit acknowledgement that the caller reviewed this exact plan. */
   confirmed: boolean
+  /** Trusted previous archive, supplied separately from any serialized refresh plan. */
+  oldStarterDir?: string
   /** Optional immutable provenance file, atomically replaced after mutations. */
   provenance?: StarterApplyProvenance
-  /** Integration hook; an exception aborts and rolls back the transaction. */
   /** Owner-reviewed paths explicitly resolved by the shared three-way merge. */
   manualMutations?: {
     writeFiles: ReadonlyMap<string, Buffer>
     deletePaths: readonly string[]
     targetPreconditions: Record<string, StarterTargetPrecondition>
   }
+  /** Integration hook; an exception aborts and rolls back the transaction. */
   onMutationApplied?: (path: string, index: number) => void
 }
 
@@ -148,26 +151,24 @@ export function parseStarterOwnershipContract(
     throw new Error('The starter ownership contract is invalid.')
   }
   const candidate = value as Partial<ScaffoldOwnershipContract>
+  const userOwnedNeverOverwrite = parsePathRules(candidate.userOwnedNeverOverwrite, 'userOwnedNeverOverwrite')
+  const pristineRefreshEligible = candidate.pristineRefreshEligible === undefined
+    ? undefined
+    : parsePathRules(candidate.pristineRefreshEligible, 'pristineRefreshEligible', true)
+  for (const path of pristineRefreshEligible ?? []) {
+    // A directory or prefix grant would silently expand to future workflows.
+    if (!/^[a-zA-Z0-9_./-]+$/.test(path) ||
+        path.split('/').some(part => /^(?:\.git|node_modules)$/i.test(part) || part.endsWith('.')) ||
+        path === STABLE_SCAFFOLD_RELEASE.source.manifestPath ||
+        !userOwnedNeverOverwrite.some(rule => matchesRule(path, rule))) {
+      throw new Error('The starter ownership contract contains invalid pristineRefreshEligible.')
+    }
+  }
   return {
-    frameworkSyncEligible: parsePathRules(
-      candidate.frameworkSyncEligible,
-      'frameworkSyncEligible',
-    ),
-    userOwnedNeverOverwrite: parsePathRules(
-      candidate.userOwnedNeverOverwrite,
-      'userOwnedNeverOverwrite',
-    ),
+    frameworkSyncEligible: parsePathRules(candidate.frameworkSyncEligible, 'frameworkSyncEligible'),
+    userOwnedNeverOverwrite,
     manualReview: parsePathRules(candidate.manualReview, 'manualReview', true),
-    // Optional: omitted when absent so earlier manifests round-trip unchanged.
-    ...(candidate.pristineRefreshEligible === undefined
-      ? {}
-      : {
-          pristineRefreshEligible: parsePathRules(
-            candidate.pristineRefreshEligible,
-            'pristineRefreshEligible',
-            true,
-          ),
-        }),
+    ...(pristineRefreshEligible === undefined ? {} : { pristineRefreshEligible }),
   }
 }
 
@@ -424,49 +425,55 @@ export function isPristineRefreshPath(
 ): boolean {
   const normalized = normalizedRelativePath(path)
   if (!normalized || normalized === STABLE_SCAFFOLD_RELEASE.source.manifestPath) return false
-  const rules = contract.pristineRefreshEligible ?? []
-  return rules.some((rule) => matchesRule(normalized, rule)) &&
+  return !!contract.pristineRefreshEligible?.includes(normalized) &&
     classifyStarterPath(normalized, contract) === 'protected'
 }
 
-/** Regular files under pristineRefreshEligible rules; never follows symlinks. */
-function collectPristineRefreshFiles(
-  root: string,
-  contract: ScaffoldOwnershipContract,
-): Map<string, string> {
-  const files = new Map<string, string>()
-  const visited = new Set<string>()
-  const visit = (absolutePath: string): void => {
-    const resolvedPath = resolve(absolutePath)
-    if (resolvedPath !== resolve(root)) assertSafeTargetParents(root, resolvedPath)
-    if (visited.has(resolvedPath)) return
-    visited.add(resolvedPath)
-    const entry = lstatSync(resolvedPath)
-    // Owner territory: skip what cannot be refreshed safely instead of failing
-    // the whole update. Symlinks, special files and installed dependencies stay
-    // untouched and unreported.
-    if (entry.isSymbolicLink()) return
-    const repositoryPath = filesystemPathToRepositoryPath(root, resolvedPath)
-    if (entry.isFile()) {
-      if (isPristineRefreshPath(repositoryPath, contract)) files.set(repositoryPath, resolvedPath)
-      return
+/** Read one exact owner file. A dangling link is never evidence of absence. */
+function readOwnerFile(root: string, path: string): Buffer | undefined {
+  const file = ensureContained(root, path)
+  assertSafeTargetParents(root, file)
+  const entry = lstatSync(file, { throwIfNoEntry: false })
+  if (!entry) return undefined
+  if (!entry.isFile()) throw new Error(`Starter synchronization requires a regular owner file: ${path}.`)
+  return readFileSync(file)
+}
+
+/**
+ * The pinned target contract names exact files. Hash the very bytes used to
+ * prove eligibility and never re-read the customer file to create that proof.
+ * An already advanced baseline can diagnose drift but cannot authorize repair.
+ */
+export function planStarterOwnerRefresh(
+  oldStarterDir: string,
+  newStarterDir: string,
+  targetDir: string,
+  ownership: ScaffoldOwnershipContract,
+): Pick<StarterRuntimeSyncPlan, 'pristineRefreshPaths' | 'ownerReviewPaths' | 'targetPreconditions'> {
+  const contract = parseStarterOwnershipContract(ownership)
+  const pristineRefreshPaths: string[] = []
+  const ownerReviewPaths: string[] = []
+  const targetPreconditions: Record<string, StarterTargetPrecondition> = Object.create(null)
+  for (const path of contract.pristineRefreshEligible ?? []) {
+    const next = readOwnerFile(newStarterDir, path)
+    if (!next) continue // Upstream removals never delete customer files.
+    const local = readOwnerFile(targetDir, path)
+    if (local?.equals(next)) continue
+    const previous = readOwnerFile(oldStarterDir, path)
+    if (previous ? !local?.equals(previous) : local !== undefined) {
+      ownerReviewPaths.push(path)
+      continue
     }
-    if (!entry.isDirectory() || basename(resolvedPath) === 'node_modules') return
-    for (const child of readdirSync(resolvedPath)) visit(join(resolvedPath, child))
+    pristineRefreshPaths.push(path)
+    targetPreconditions[path] = local
+      ? { kind: 'file', sha256: createHash('sha256').update(local).digest('hex') }
+      : { kind: 'missing' }
   }
-  for (const rule of contract.pristineRefreshEligible ?? []) {
-    const rootPath = join(root, ruleRoot(rule))
-    if (!existsSync(rootPath)) continue
-    if (rule.endsWith('*') && !rule.endsWith('/**')) {
-      for (const child of readdirSync(rootPath)) {
-        const childPath = join(rootPath, child)
-        if (matchesRule(filesystemPathToRepositoryPath(root, childPath), rule)) visit(childPath)
-      }
-    } else {
-      visit(rootPath)
-    }
+  return {
+    targetPreconditions,
+    ...(pristineRefreshPaths.length ? { pristineRefreshPaths: pristineRefreshPaths.sort() } : {}),
+    ...(ownerReviewPaths.length ? { ownerReviewPaths: ownerReviewPaths.sort() } : {}),
   }
-  return files
 }
 
 function sameFile(left?: string, right?: string): boolean {
@@ -492,10 +499,9 @@ function matchesTargetPrecondition(
   path: string,
   precondition: StarterTargetPrecondition,
 ): boolean {
-  if (precondition.kind === 'missing') return !existsSync(path)
-  if (!existsSync(path)) return false
-  const entry = lstatSync(path)
-  return entry.isFile() && !entry.isSymbolicLink() &&
+  const entry = lstatSync(path, { throwIfNoEntry: false })
+  if (precondition.kind === 'missing') return !entry
+  return !!entry && entry.isFile() && !entry.isSymbolicLink() &&
     fileSha256(path) === precondition.sha256
 }
 
@@ -586,29 +592,9 @@ export function planStarterRuntimeSync(
 
   const sortedCopyPaths = copyPaths.sort()
   const sortedDeletePaths = deletePaths.sort()
-  // Owner files the target release marked refreshable. A file is written only
-  // while it is pristine (byte-identical to the recorded starter's copy) or
-  // absent on both sides, so customer edits can never be overwritten. Edited
-  // files the starter changed are reported for review; deletions never happen.
-  const pristineRefreshPaths: string[] = []
-  const ownerReviewPaths: string[] = []
-  if ((contract.pristineRefreshEligible ?? []).length > 0) {
-    const oldOwnerFiles = collectPristineRefreshFiles(resolve(oldStarterDir), contract)
-    const newOwnerFiles = collectPristineRefreshFiles(resolve(newStarterDir), contract)
-    const targetOwnerFiles = collectPristineRefreshFiles(resolve(targetDir), contract)
-    for (const path of new Set([...oldOwnerFiles.keys(), ...newOwnerFiles.keys(), ...targetOwnerFiles.keys()])) {
-      const oldPath = oldOwnerFiles.get(path)
-      const newPath = newOwnerFiles.get(path)
-      const targetPath = targetOwnerFiles.get(path)
-      if (!newPath || sameFile(newPath, oldPath) || sameFile(targetPath, newPath)) continue
-      if (sameFile(targetPath, oldPath)) pristineRefreshPaths.push(path)
-      else ownerReviewPaths.push(path)
-    }
-  }
-
-  const sortedPristinePaths = pristineRefreshPaths.sort()
+  const owner = planStarterOwnerRefresh(oldStarterDir, newStarterDir, targetDir, contract)
   const targetPreconditions = Object.fromEntries(
-    [...sortedCopyPaths, ...sortedDeletePaths, ...sortedPristinePaths].map((path) => [
+    [...sortedCopyPaths, ...sortedDeletePaths].map((path) => [
       path,
       mergedPreconditions[path] ?? captureTargetPrecondition(ensureContained(targetDir, path)),
     ]),
@@ -621,10 +607,9 @@ export function planStarterRuntimeSync(
     manualReviewPaths: [...manualReviewPaths].sort(),
     preservedPaths: preservedPaths.sort(),
     unchangedPaths: unchangedPaths.sort(),
-    targetPreconditions,
+    ...owner,
+    targetPreconditions: { ...targetPreconditions, ...owner.targetPreconditions },
     ...(Object.keys(mergedContents).length ? { mergedContents } : {}),
-    ...(sortedPristinePaths.length ? { pristineRefreshPaths: sortedPristinePaths } : {}),
-    ...(ownerReviewPaths.length ? { ownerReviewPaths: ownerReviewPaths.sort() } : {}),
   }
 }
 
@@ -639,18 +624,22 @@ function ensureContained(root: string, repositoryPath: string): string {
 
 function assertSafeTargetParents(root: string, path: string): void {
   const resolvedRoot = resolve(root)
-  let parent = dirname(resolve(path))
-  while (parent !== resolvedRoot) {
-    if (!parent.startsWith(`${resolvedRoot}${sep}`)) {
-      throw new Error('Starter synchronization parent resolved outside its target.')
+  if (!lstatSync(resolvedRoot).isDirectory()) {
+    throw new Error('Starter synchronization requires a regular target directory.')
+  }
+  const directory = dirname(resolve(path))
+  if (directory === resolvedRoot) return
+  if (!directory.startsWith(`${resolvedRoot}${sep}`)) {
+    throw new Error('Starter synchronization parent resolved outside its target.')
+  }
+  // Check from the root down to avoid traversing an unchecked ancestor.
+  let parent = resolvedRoot
+  for (const segment of relative(resolvedRoot, directory).split(sep)) {
+    parent = join(parent, segment)
+    const entry = lstatSync(parent, { throwIfNoEntry: false })
+    if (entry && !entry.isDirectory()) {
+      throw new Error('Starter synchronization refuses unsafe target parents.')
     }
-    if (existsSync(parent)) {
-      const entry = lstatSync(parent)
-      if (!entry.isDirectory() || entry.isSymbolicLink()) {
-        throw new Error('Starter synchronization refuses unsafe target parents.')
-      }
-    }
-    parent = dirname(parent)
   }
 }
 
@@ -668,6 +657,9 @@ export function applyStarterRuntimeSyncPlan(
   }
   if (plan.conflictPaths.length > 0) {
     throw new Error('Resolve starter synchronization conflicts before applying.')
+  }
+  if (plan.ownerReviewPaths?.length) {
+    throw new Error('Resolve starter owner file differences before applying.')
   }
   const manual = options.manualMutations
   const pristinePaths = new Set(plan.pristineRefreshPaths ?? [])
@@ -702,6 +694,24 @@ export function applyStarterRuntimeSyncPlan(
     }
   }
 
+  if (contract.pristineRefreshEligible?.length) {
+    // A caller may deserialize or edit a plan. Re-establish the exact set and
+    // proof from trusted archives, including files omitted from that plan.
+    if (!options.oldStarterDir || resolve(options.oldStarterDir) === resolve(targetDir)) {
+      throw new Error('Starter refresh requires the trusted previous starter archive.')
+    }
+    const verified = planStarterOwnerRefresh(options.oldStarterDir, newStarterDir, targetDir, contract)
+    const expected = verified.pristineRefreshPaths ?? []
+    if (verified.ownerReviewPaths?.length || expected.length !== pristinePaths.size ||
+        expected.some(path => !pristinePaths.has(path) ||
+          preconditions[path].kind !== verified.targetPreconditions[path].kind ||
+          preconditions[path].sha256 !== verified.targetPreconditions[path].sha256)) {
+      throw new Error('Starter synchronization owner target changed after planning or the refresh plan was altered.')
+    }
+    // Keep independent preconditions even if the caller mutates its plan later.
+    Object.assign(preconditions, verified.targetPreconditions)
+  }
+
   const targetRoot = resolve(targetDir)
   const targetRootEntry = lstatSync(targetRoot)
   if (!targetRootEntry.isDirectory() || targetRootEntry.isSymbolicLink()) {
@@ -732,6 +742,7 @@ export function applyStarterRuntimeSyncPlan(
     path: string
     targetPath: string
     precondition: StarterTargetPrecondition
+    installed: StarterTargetPrecondition
   }> = []
   let mutationIndex = 0
 
@@ -752,20 +763,33 @@ export function applyStarterRuntimeSyncPlan(
     precondition: StarterTargetPrecondition,
     replacementPath?: string,
   ): void => {
+    const installed: StarterTargetPrecondition = replacementPath
+      ? { kind: 'file', sha256: fileSha256(replacementPath) }
+      : { kind: 'missing' }
     assertSafeTargetParents(targetDir, targetPath)
     if (!matchesTargetPrecondition(targetPath, precondition)) {
       throw new Error(`Starter synchronization target changed after planning: ${path}.`)
     }
     if (precondition.kind === 'file') {
-      copyFileSync(targetPath, backupPath(path))
+      const backup = backupPath(path)
+      copyFileSync(targetPath, backup)
+      assertSafeTargetParents(targetDir, targetPath)
+      if (!matchesTargetPrecondition(backup, precondition) || !matchesTargetPrecondition(targetPath, precondition)) {
+        throw new Error(`Starter synchronization target changed after planning: ${path}.`)
+      }
     }
-    applied.push({ path, targetPath, precondition })
-    if (replacementPath) {
+    if (replacementPath && precondition.kind === 'missing') {
+      // A link installs the staged bytes atomically and fails if a competing
+      // writer created this path after the last existence check.
       mkdirSync(dirname(targetPath), { recursive: true })
+      assertSafeTargetParents(targetDir, targetPath)
+      linkSync(replacementPath, targetPath)
+    } else if (replacementPath) {
       renameSync(replacementPath, targetPath)
     } else {
       rmSync(targetPath, { force: true })
     }
+    applied.push({ path, targetPath, precondition, installed })
     options.onMutationApplied?.(path, mutationIndex)
     mutationIndex += 1
   }
@@ -831,6 +855,10 @@ export function applyStarterRuntimeSyncPlan(
         ensureContained(stagedDir, path),
       )
     }
+    if (contract.pristineRefreshEligible?.length &&
+        planStarterOwnerRefresh(newStarterDir, newStarterDir, targetDir, contract).ownerReviewPaths?.length) {
+      throw new Error('Starter synchronization owner target changed after planning.')
+    }
     if (options.provenance && provenanceStagePath) {
       const provenancePrecondition: StarterTargetPrecondition = {
         kind: 'file',
@@ -847,9 +875,15 @@ export function applyStarterRuntimeSyncPlan(
     let rollbackError: unknown
     for (const mutation of applied.reverse()) {
       try {
-        rmSync(mutation.targetPath, { force: true })
-        if (mutation.precondition.kind === 'file') {
-          mkdirSync(dirname(mutation.targetPath), { recursive: true })
+        assertSafeTargetParents(targetDir, mutation.targetPath)
+        // Roll back our own bytes only. A subsequent owner edit or deletion
+        // wins even when it caused the final consistency check to fail.
+        if (!matchesTargetPrecondition(mutation.targetPath, mutation.installed)) continue
+        if (mutation.precondition.kind === 'missing') {
+          rmSync(mutation.targetPath, { force: true })
+        } else if (mutation.installed.kind === 'missing') {
+          linkSync(backupPath(mutation.path), mutation.targetPath)
+        } else {
           renameSync(backupPath(mutation.path), mutation.targetPath)
         }
       } catch (candidate) {

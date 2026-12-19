@@ -738,3 +738,73 @@ describe('removing the frozen CLI from the default starter', () => {
     expect(JSON.parse(readFileSync(join(target, 'package.json'), 'utf8')).devDependencies['@thallylabs/cli']).toBe('0.8.99')
   })
 })
+
+describe('starter CI review and provenance', () => {
+  const path = '.github/workflows/ci.yml'
+  const ownership = {
+    ...oldOwnership,
+    userOwnedNeverOverwrite: [...oldOwnership.userOwnedNeverOverwrite, '.github/**'],
+  }
+  const optedIn = { ...ownership, pristineRefreshEligible: [path] }
+
+  function ciFixture(sameRelease = false) {
+    const next = releaseFixture(2, optedIn)
+    const old = sameRelease ? next : releaseFixture(1, ownership)
+    write(next.tree, path, 'isolated CLI\n')
+    write(old.tree, path, 'isolated CLI\n')
+    const targetDir = directory('thally-ci-site-')
+    copyTree(old.tree, targetDir)
+    const download = fixtureDownload(new Map([[old.release.source.commitSha, old.tree], [next.release.source.commitSha, next.tree]]))
+    const options = {
+      targetDir,
+      download,
+      releases: sameRelease ? [next.release] : [next.release, old.release],
+      targetRelease: next.release,
+    }
+    return { old, next, targetDir, options }
+  }
+
+  it.each([true, false])('reports stale CI even if both archives match (same release %s)', async sameRelease => {
+    const { old, targetDir, options } = ciFixture(sameRelease)
+    write(targetDir, path, 'root CLI\n')
+    for (const apply of [false, true]) {
+      const result = await updateStarterProject({ ...options, apply, confirmed: apply })
+      expect(result.isUpToDate).toBe(false)
+      expect(result.applied).toBe(false)
+      expect(result.plan.ownerReviewPaths).toEqual([path])
+      expect(result.plan.pristineRefreshPaths).toBeUndefined()
+      expect(readFileSync(join(targetDir, path), 'utf8')).toBe('root CLI\n')
+      expect(readFileSync(join(targetDir, 'framework/runtime.ts'))).toEqual(readFileSync(join(old.tree, 'framework/runtime.ts')))
+      expect(readFileSync(join(targetDir, 'starter-release.json'), 'utf8')).toBe(old.manifestSource)
+    }
+    rmSync(join(targetDir, path))
+    const missing = await updateStarterProject({ ...options, apply: true, confirmed: true })
+    expect(missing.plan.ownerReviewPaths).toEqual([path])
+    expect(missing.applied).toBe(false)
+    expect(() => readFileSync(join(targetDir, path))).toThrow()
+  })
+
+  it('updates pristine CI with the framework and reports a clean second run', async () => {
+    const { old, next, targetDir, options } = ciFixture()
+    for (const root of [old.tree, targetDir]) write(root, path, 'root CLI\n')
+    const preview = await updateStarterProject(options)
+    expect(preview.plan.pristineRefreshPaths).toEqual([path])
+    const applied = await updateStarterProject({ ...options, apply: true, confirmed: true })
+    expect(applied.applied).toBe(true)
+    expect(readFileSync(join(targetDir, path), 'utf8')).toBe('isolated CLI\n')
+    expect(readFileSync(join(targetDir, 'starter-release.json'), 'utf8')).toBe(next.manifestSource)
+    const repeated = await updateStarterProject({ ...options, apply: true, confirmed: true })
+    expect(repeated.isUpToDate).toBe(true)
+    expect(repeated.applied).toBe(false)
+    expect(repeated.plan.ownerReviewPaths).toBeUndefined()
+    expect(repeated.plan.pristineRefreshPaths).toBeUndefined()
+  })
+
+  it('retains the no-download fast path for earlier manifests with no opt-in', async () => {
+    const { old, options } = ciFixture()
+    const download = vi.fn(async () => { throw new Error('unexpected download') })
+    const current = await updateStarterProject({ ...options, targetRelease: old.release, download })
+    expect(current.isUpToDate).toBe(true)
+    expect(download).not.toHaveBeenCalled()
+  })
+})

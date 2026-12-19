@@ -35,6 +35,26 @@ describe('historical scaffold upgrade canary', () => {
     expect(readFileSync(join(target.root, 'starter-release.json'))).toEqual(original);
   });
 
+  it('allows only the planned protected workflow to reach the exact candidate bytes', async () => {
+    const old = fixture(1), target = fixture(2);
+    const workflow = '.github/workflows/ci.yml';
+    for (const { root, release } of [old, target]) {
+      mkdirSync(join(root, '.github/workflows'), { recursive: true });
+      writeFileSync(join(root, workflow), `name: v${release.starterVersion}\n`);
+      writeFileSync(join(root, '.github/workflows/deploy.yml'), `name: deploy-${release.starterVersion}\n`);
+      const path = join(root, 'starter-release.json');
+      const manifest = JSON.parse(readFileSync(path, 'utf8'));
+      manifest.ownership.userOwnedNeverOverwrite.push('.github/**');
+      if (release === target.release) manifest.ownership.pristineRefreshEligible = [workflow];
+      writeFileSync(path, JSON.stringify(manifest));
+      release.source.manifestSha256 = createHash('sha256').update(readFileSync(path)).digest('hex');
+    }
+    await expect(verifyScaffoldUpgrades({
+      target: target.release, candidateDirectory: target.root, current: old.release, releases: [old.release],
+      download: async directory => cpSync(old.root, directory, { recursive: true }),
+    })).resolves.toEqual([old.release.id]);
+  });
+
   it('checks current stable even when the candidate keeps the same default record', async () => {
     const oldest = fixture(1), target = fixture(2);
     const checked = await verifyScaffoldUpgrades({ target: target.release, candidateDirectory: target.root, current: target.release, releases: [oldest.release], download: async directory => cpSync(oldest.root, directory, { recursive: true }) });

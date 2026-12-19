@@ -24,7 +24,7 @@ export interface ScaffoldOwnershipContract {
   userOwnedNeverOverwrite: readonly string[]
   manualReview: readonly string[]
   /**
-   * Owner paths the updater may refresh only while they are pristine: the
+   * Exact protected file paths the updater may refresh only while pristine: the
    * customer's file is byte-identical to the recorded starter's copy, or both
    * are absent. Edited files are never written; they are reported for review.
    * Optional so earlier manifests and CLIs remain compatible.
