@@ -5,24 +5,27 @@
 name: Publish packages
 
 run-name: >-
-  Publish packages${{ inputs.request_id && format(' · {0}', inputs.request_id) || '' }}
+  ${{ inputs.stage_only && 'Stage packages only' || (inputs.request_id && format('Publish packages · {0}', inputs.request_id) || 'Publish packages') }}
 
 on:
-  # CI-gated release-record merges start the package-first tail automatically;
-  # manual dispatch remains an idempotent recovery path for an interrupted
-  # publish or handoff.
+  # Main starts staging. A manual run defaults to a rehearsal and can also
+  # recover an interrupted publication through the same approval gate.
   push:
     branches: [main]
     paths:
       - packages/**
   workflow_dispatch:
     inputs:
+      stage_only:
+        description: Test staged tarballs and stop before attestation, publication or handoff
+        type: boolean
+        default: true
       request_id:
         description: Release-controller correlation id for recovery
         required: false
         type: string
       release_commit_sha:
-        description: Exact reviewed main commit to recover and publish
+        description: Exact reviewed main commit to stage or recover
         required: true
         type: string
 
@@ -34,7 +37,9 @@ permissions:
 
 concurrency:
   group: publish-packages
+  # A human review can span multiple merges. Retain queued releases in order.
   cancel-in-progress: false
+  queue: max
 
 jobs:
   plan:
@@ -53,7 +58,7 @@ jobs:
       - name: Checkout trusted release policy
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Checkout immutable release source
@@ -171,7 +176,7 @@ jobs:
       - name: Checkout trusted release policy
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Checkout immutable release source
@@ -212,6 +217,8 @@ jobs:
 
   verify:
     name: Pack once
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     needs: plan
     if: needs.plan.outputs.has_packages == 'true'
     runs-on: ubuntu-latest
@@ -219,7 +226,7 @@ jobs:
       - name: Checkout trusted release policy
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Checkout immutable release source
@@ -287,6 +294,7 @@ jobs:
         run: node .github/scripts/verify-release-install.mjs .release-artifacts/manifest.json
 
       - name: Upload immutable release artifacts
+        id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: npm-release-${{ needs.plan.outputs.release_sha }}
@@ -297,10 +305,51 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  attest:
-    name: Attest package bytes
+  # Never execute an installed package in the OIDC publisher. Exercise the
+  # uploaded bytes on a fresh runner with no deployment credentials.
+  stage:
+    name: Stage npm packages
     needs: [plan, verify, test]
     if: needs.plan.outputs.has_packages == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      manifest_sha256: ${{ steps.smoke.outputs.manifest_sha256 }}
+    steps:
+      - name: Checkout trusted release policy
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Download staging candidate
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.verify.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: .release-artifacts
+
+      - name: Install and smoke test the release
+        id: smoke
+        env:
+          RELEASE_SHA: ${{ needs.plan.outputs.release_sha }}
+          ARTIFACT_ID: ${{ needs.verify.outputs.artifact_id }}
+          EXPECTED_PLAN_SHA256: ${{ needs.plan.outputs.plan_sha256 }}
+        run: node .github/scripts/stage-release.mjs .release-artifacts/manifest.json "$EXPECTED_PLAN_SHA256"
+
+  attest:
+    name: Attest package bytes
+    needs: [plan, verify, test, stage]
+    if: needs.plan.outputs.has_packages == 'true' && !inputs.stage_only
     runs-on: ubuntu-latest
     permissions:
       attestations: write
@@ -310,7 +359,9 @@ jobs:
       - name: Download immutable release artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: npm-release-${{ needs.plan.outputs.release_sha }}
+          artifact-ids: ${{ needs.verify.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
           path: .release-artifacts
 
       - name: Attest package provenance
@@ -320,20 +371,44 @@ jobs:
 
   publish:
     name: Publish exact package bytes
-    needs: [plan, verify, test, attest]
-    if: needs.plan.outputs.has_packages == 'true'
+    needs: [plan, verify, test, stage, attest]
+    if: needs.plan.outputs.has_packages == 'true' && !inputs.stage_only
     runs-on: ubuntu-latest
     environment: npm-production
     permissions:
+      actions: read
       contents: read
       # No dependency installation, tests, builds, or lifecycle scripts run in
       # this job. npm exchanges OIDC only while publishing pre-attested bytes.
       id-token: write
     steps:
+      # Environments can be re-created without protection. Fail closed if
+      # GitHub did not record a human review for this run and environment.
+      - name: Require npm production approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          policy="$(gh api "repos/$GITHUB_REPOSITORY/environments/npm-production")"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" |
+            jq -e --argjson policy "$policy" '
+              $policy.can_admins_bypass == false and
+              $policy.name == "npm-production" and ($policy.id | type == "number") and
+              all(.[]; .state != "rejected" or all(.environments[]; .id != $policy.id)) and
+              any(.[]; . as $review |
+                .state == "approved" and .user.type == "User" and
+                any(.environments[]; .name == $policy.name and .id == $policy.id) and
+                any($policy.protection_rules[] | select(.type == "required_reviewers") | .reviewers[];
+                  .type == "User" and (.reviewer.id | type == "number") and .reviewer.id == $review.user.id))
+            ' > /dev/null || {
+            echo "::error::Missing human approval for npm-production. Check environment protection before retrying."
+            exit 1
+          }
+
       - name: Checkout trusted publish policy
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Set up Node
@@ -346,8 +421,18 @@ jobs:
       - name: Download attested release artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: npm-release-${{ needs.plan.outputs.release_sha }}
+          artifact-ids: ${{ needs.verify.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
           path: .release-artifacts
+
+      - name: Match the staged manifest
+        env:
+          STAGED_SHA256: ${{ needs.stage.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$STAGED_SHA256" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          echo "$STAGED_SHA256  .release-artifacts/manifest.json" | sha256sum -c -
 
       - name: Publish and verify exact tarballs
         env:
@@ -377,7 +462,7 @@ jobs:
       - name: Checkout trusted handoff policy
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Checkout the published record

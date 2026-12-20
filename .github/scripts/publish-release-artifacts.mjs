@@ -114,14 +114,10 @@ async function verifyExistingPackage(spec, artifact, tarball, metadata, fetchReg
   }
 }
 
-/** Validate and publish every tarball in topological order. */
-export async function publishReleaseArtifacts(manifestPath, expectedPlanSha256, {
-  verifyOnly = false,
-  runCommand = run,
-  sleep,
-  fetchRegistryTarball = registryTarball,
-} = {}) {
-  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+/** Verify release identity, contents and dependency order without registry access. */
+export async function validateReleaseArtifacts(manifestPath, expectedPlanSha256, runCommand = run) {
+  const bytes = await readFile(manifestPath)
+  const manifest = JSON.parse(bytes.toString('utf8'))
   if (
     manifest.schemaVersion !== 2 ||
     !manifest.plan ||
@@ -155,14 +151,14 @@ export async function publishReleaseArtifacts(manifestPath, expectedPlanSha256, 
 
   const selectedNames = new Set(expected.map((entry) => entry.name))
   const validatedNames = new Set()
-  const verifiedArtifacts = []
   for (const [index, artifact] of manifest.packages.entries()) {
     const { workspace, name: packageName, version } = expected[index]
     if (
       artifact.workspace !== workspace ||
       artifact.name !== packageName ||
       artifact.version !== version ||
-      !/^packages\/[^/]+$/.test(workspace) ||
+      !/^packages\/[a-z0-9-]+$/.test(workspace) ||
+      !/^(@[a-z0-9-]+\/)?[a-z0-9-]+$/.test(packageName) ||
       !/^\d+\.\d+\.\d+$/.test(version) ||
       !/^[a-zA-Z0-9@._+-]+\.tgz$/.test(artifact.filename) ||
       !/^sha512-[A-Za-z0-9+/]+={0,2}$/.test(artifact.integrity)
@@ -195,6 +191,22 @@ export async function publishReleaseArtifacts(manifestPath, expectedPlanSha256, 
       }
     }
 
+    validatedNames.add(artifact.name)
+  }
+  return { manifest, manifestSha256: createHash('sha256').update(bytes).digest('hex') }
+}
+
+/** Validate and publish every tarball in topological order. */
+export async function publishReleaseArtifacts(manifestPath, expectedPlanSha256, {
+  verifyOnly = false,
+  runCommand = run,
+  sleep,
+  fetchRegistryTarball = registryTarball,
+} = {}) {
+  const { manifest } = await validateReleaseArtifacts(manifestPath, expectedPlanSha256, runCommand)
+  const verifiedArtifacts = []
+  for (const artifact of manifest.packages) {
+    const tarball = join(dirname(manifestPath), artifact.filename)
     const spec = `${artifact.name}@${artifact.version}`
     // A new version is expected to be absent. Waiting for repeated E404s
     // before its first publish only delays the dependency-ordered release.
@@ -205,7 +217,6 @@ export async function publishReleaseArtifacts(manifestPath, expectedPlanSha256, 
     })
     if (existing) await verifyExistingPackage(spec, artifact, tarball, existing, fetchRegistryTarball)
     verifiedArtifacts.push({ artifact, tarball, spec, existing })
-    validatedNames.add(artifact.name)
   }
 
   // Validate every artifact and pre-existing npm version before the first

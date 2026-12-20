@@ -7,7 +7,7 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -27,9 +27,12 @@ export function releaseTarballSpecs(manifestPath, artifacts) {
   )
 }
 
-/** Prove the tarballs install without workspace links and expose real entrypoints. */
-export async function verifyReleaseInstall(manifestPath) {
-  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+/**
+ * Prove the tarballs install without workspace links and expose real entrypoints.
+ * Staging supplies the already validated manifest and a probe to run before cleanup.
+ */
+export async function verifyReleaseInstall(manifestPath, { manifest, smoke } = {}) {
+  manifest ??= JSON.parse(await readFile(manifestPath, 'utf8'))
   if (manifest.schemaVersion !== 2 || !Array.isArray(manifest.packages) || manifest.packages.length === 0) {
     throw new Error('A non-empty release artifact manifest is required.')
   }
@@ -41,17 +44,26 @@ export async function verifyReleaseInstall(manifestPath) {
       throw new Error('The release artifact contains an invalid npm package path.')
     }
   }
-  const directory = await mkdtemp(join(tmpdir(), 'thally-package-install-'))
+  const directory = await mkdtemp(join(await realpath(tmpdir()), 'thally-package-install-'))
   try {
     await writeFile(join(directory, 'package.json'), '{"name":"thally-release-install","version":"1.0.0","private":true}\n')
     const tarballs = releaseTarballSpecs(manifestPath, manifest.packages)
+    // Staging must never pass Actions file commands or credentials into a package.
+    const env = smoke ? { PATH: process.env.PATH, HOME: directory, CI: 'true' } : process.env
     const installed = spawnSync('npm', [
       'install', '--ignore-scripts', '--no-audit', '--no-fund', ...tarballs,
-    ], { cwd: directory, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 })
+    ], { cwd: directory, env, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 })
     if (installed.status !== 0) {
       throw new Error(`The release tarballs did not clean-install: ${installed.stderr.trim()}`)
     }
+    const lock = smoke && JSON.parse(await readFile(join(directory, 'package-lock.json'), 'utf8'))
     for (const artifact of manifest.packages) {
+      if (lock) {
+        const entry = lock.packages[`node_modules/${artifact.name}`]
+        if (!entry?.resolved?.startsWith('file:') || entry.integrity !== artifact.integrity) {
+          throw new Error(`${artifact.name} did not install from its staged tarball.`)
+        }
+      }
       const packageRoot = join(directory, 'node_modules', artifact.name)
       const packageManifest = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8'))
       if (packageManifest.name !== artifact.name || packageManifest.version !== artifact.version) {
@@ -65,6 +77,7 @@ export async function verifyReleaseInstall(manifestPath) {
       }
     }
     console.info(`Clean-installed ${manifest.packages.length} release package(s).`)
+    if (smoke) return await smoke(directory, env)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

@@ -1,7 +1,8 @@
 # Release the public runtime and starter
 
-The normal production path has one operator action. After runtime or starter
-changes are merged, run **Full release** from the `thally` Actions page, or run:
+Package changes on main automatically start staging. A human approves
+publication to npm. For a scaffold release, start **Full release** from the
+`thally` Actions page after runtime or starter changes merge, or run
 
 ```bash
 npm run release:full
@@ -29,10 +30,10 @@ pull request while starter CI is still running. Nothing merges early:
   never reached starter `main` cannot be merged by hand.
 
 **Stage 2, `Publish · Promote to Cloud`, is the asynchronous tail.** It starts
-when the record is merged, waits for the scaffold packages to be published and
-verified through npm trusted publishing, then waits for the managed scaffold
-promotion to complete. It usually takes about twenty minutes, and longer
-when the hosted toolchain must first be synchronized and verified. It changes
+when the record is merged. Open **Publish packages** for the record commit,
+review its staging results and approve **npm-production**. The controller
+waits for registry verification and the managed scaffold promotion. Allow
+time for approval and any hosted toolchain synchronization. It changes
 no repository itself. A failure in this stage fails the workflow run, including
 a managed promotion that is still running after the stage's wait limit; once
 that promotion finishes, dispatch **Full release** again.
@@ -46,7 +47,51 @@ A failed phase stops the controller and leaves its workflow run visible for
 diagnosis. Re-running the controller is safe; already-stable inputs are a
 successful no-op.
 
+### Stage and promote npm packages
+
+1. Open [Publish packages](https://github.com/thallylabs/thally/actions/workflows/publish-packages.yml)
+   for the merge. Package-only releases follow the same path. Merges without
+   publishable packages skip staging and publication. Releases queue in order.
+2. Check **Stage npm packages**. After the tests and packing pass, a fresh
+   runner downloads that upload by ID and verifies its plan, package set and
+   SHA-512 hashes. It installs the tarballs together with lifecycle scripts
+   disabled and exercises their installed entry points. CLI releases also
+   check navigation on a small docs site. The staging summary records the
+   source commit, artifact ID, manifest digest, packages and checks.
+3. Compare these values with the intended change. Download the run artifact
+   for additional testing if needed. These files are visible to readers of
+   this public repository. Staging creates no npm versions or tags.
+4. Under **Review deployments**, approve **npm-production** only if the
+   candidate is correct. Reject unexpected packages or failed validation.
+   Approval releases the whole listed set. It does not select a subset.
+5. The publisher checks the review, downloads the same attested artifact,
+   compares the staged manifest digest and rechecks each tarball before
+   publishing. Confirm every registry integrity check passed. The scaffold
+   handoff follows only a successful release-record publication.
+
+For a rehearsal, select **Run workflow** on `main`. Leave `stage_only`
+checked and supply the full SHA of the latest package change or the current
+stable record. A rehearsal stops after staging. It cannot be promoted in
+place. A production run stages its own artifact for review.
+
+A normal release waits at the GitHub environment until reviewed. **Full
+release** stops observing npm after 40 minutes. If that happens, open the
+original **Publish packages** run and check its status before restarting
+anything. The observer timing out does not cancel a waiting publication.
+Reject stale requests. A rejection requires a new dispatch. Artifacts expire after seven days. Recover expired
+or failed runs with a fresh dispatch and review the new summary.
+
 ### Recovering from a failed release
+
+- **Staging failed or the candidate was rejected.** No npm upload occurs.
+  Fix the issue through a reviewed change. For a transient failure on a
+  package-only release, dispatch **Publish packages** on `main` with the
+  exact SHA and `stage_only` unchecked. Approval is still required.
+- **Publication stopped partway through the set.** Check which versions
+  reached npm. An approved retry accepts existing versions only when their
+  verified contents match. For a bad published package, prepare a corrected
+  version through the same review process. A rejected candidate cannot
+  undo versions that already reached npm.
 
 - **Stage 1 failed before the record merged.** Dispatch **Full release**
   again. The failed promotion closed its record pull request; the new run
@@ -181,8 +226,8 @@ environment in `thally` and `starter`, restricted to the `main` branch. Each
 job mints a token narrowed to only the permissions it needs; the controller
 cannot write source, and destination PR jobs cannot dispatch other workflows.
 The branch restriction is the security boundary: workflow revisions on feature
-branches cannot receive the App key. The workflow-dispatch click itself is the
-release authorization.
+branches cannot receive the App key. Dispatch authorizes coordination. Publishing to npm
+requires a separate environment review.
 
 ```bash
 export RELEASE_APP_CLIENT_ID='<github-app-client-id>'
@@ -221,7 +266,13 @@ JSON
 done
 ```
 
-Keep npm trusted publishing bound to the existing `npm-production` environment.
+Keep npm trusted publishing bound to `publish-packages.yml` and the
+`npm-production` environment. Restrict that environment to the `main` branch,
+require a named maintainer as a user reviewer, and disable administrator
+bypass. Allow the initiating maintainer to review when the release has only
+one reviewer. Reviewers can be rotated in the environment settings. The job
+checks GitHub's review history against the current environment ID and
+configured user reviewers. An unprotected environment blocks publication.
 Do not add npm or cross-repository PATs. The verified package workflow mints a
 short-lived Actions-only token to hand the immutable release locator to the
 managed scaffold promotion.
