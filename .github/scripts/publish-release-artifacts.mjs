@@ -115,7 +115,7 @@ async function verifyExistingPackage(spec, artifact, tarball, metadata, fetchReg
 }
 
 /** Verify release identity, contents and dependency order without registry access. */
-export async function validateReleaseArtifacts(manifestPath, expectedPlanSha256, runCommand = run) {
+export async function validateReleaseArtifacts(manifestPath, expectedPlanSha256, runCommand = run, channel = 'production') {
   const bytes = await readFile(manifestPath)
   const manifest = JSON.parse(bytes.toString('utf8'))
   if (
@@ -135,6 +135,7 @@ export async function validateReleaseArtifacts(manifestPath, expectedPlanSha256,
   if (manifest.planSha256 !== expectedPlanSha256 || actualPlanSha256 !== expectedPlanSha256) {
     throw new Error('The npm release plan differs from the trusted planning job.')
   }
+  if (!['production', 'staging'].includes(channel)) throw new Error('Unknown npm channel.')
   const expected = manifest.plan.packages
   const dispositions = manifest.plan.dispositions.filter((entry) => entry.disposition === 'publish')
   if (
@@ -159,7 +160,10 @@ export async function validateReleaseArtifacts(manifestPath, expectedPlanSha256,
       artifact.version !== version ||
       !/^packages\/[a-z0-9-]+$/.test(workspace) ||
       !/^(@[a-z0-9-]+\/)?[a-z0-9-]+$/.test(packageName) ||
-      !/^\d+\.\d+\.\d+$/.test(version) ||
+      !(channel === 'production'
+        ? /^\d+\.\d+\.\d+$/.test(version)
+        : /^\d+\.\d+\.\d+-staging\.g[a-f0-9]{40}$/.test(version) &&
+          version.endsWith('-staging.g' + manifest.plan.sourceSha)) ||
       !/^[a-zA-Z0-9@._+-]+\.tgz$/.test(artifact.filename) ||
       !/^sha512-[A-Za-z0-9+/]+={0,2}$/.test(artifact.integrity)
     ) {
@@ -198,12 +202,13 @@ export async function validateReleaseArtifacts(manifestPath, expectedPlanSha256,
 
 /** Validate and publish every tarball in topological order. */
 export async function publishReleaseArtifacts(manifestPath, expectedPlanSha256, {
+  channel = 'production',
   verifyOnly = false,
   runCommand = run,
   sleep,
   fetchRegistryTarball = registryTarball,
 } = {}) {
-  const { manifest } = await validateReleaseArtifacts(manifestPath, expectedPlanSha256, runCommand)
+  const { manifest } = await validateReleaseArtifacts(manifestPath, expectedPlanSha256, runCommand, channel)
   const verifiedArtifacts = []
   for (const artifact of manifest.packages) {
     const tarball = join(dirname(manifestPath), artifact.filename)
@@ -235,7 +240,7 @@ export async function publishReleaseArtifacts(manifestPath, expectedPlanSha256, 
     if (!existing) {
       const published = runCommand(
         'npm',
-        ['publish', tarball, '--access', 'public', '--ignore-scripts', '--provenance'],
+        ['publish', tarball, '--tag', channel === 'staging' ? 'staging' : 'latest', '--access', 'public', '--ignore-scripts', '--provenance'],
         true,
       )
       if (published.status !== 0) {
@@ -261,6 +266,7 @@ export async function publishReleaseArtifacts(manifestPath, expectedPlanSha256, 
 
 if (process.argv[1]?.endsWith('publish-release-artifacts.mjs')) {
   await publishReleaseArtifacts(process.argv[2], process.argv[3], {
+    channel: process.argv.includes('--staging') ? 'staging' : 'production',
     verifyOnly: process.argv.includes('--verify-only'),
   })
 }

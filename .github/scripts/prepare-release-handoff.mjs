@@ -129,7 +129,7 @@ if (isDirectRun) {
   const payload = createReleaseHandoffPayload({
     record,
     recordRepository: process.env.GITHUB_REPOSITORY,
-    recordCommitSha: process.env.GITHUB_SHA ?? '',
+    recordCommitSha: process.env.RECORD_COMMIT_SHA ?? process.env.GITHUB_SHA ?? '',
   })
   writeReleaseHandoffOutputs(process.env.GITHUB_OUTPUT, payload)
   console.log(`Prepared ${RELEASE_HANDOFF_EVENT} for ${payload.release_id}`)
