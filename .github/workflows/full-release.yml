@@ -597,6 +597,7 @@ jobs:
             --repo thallylabs/thally \
             --ref main \
             -f request_id="$REQUEST_ID" \
+            -f stage_only=false \
             -f release_commit_sha="$RECORD_SHA"
 
       - name: Resolve the active release
@@ -634,12 +635,12 @@ jobs:
             echo "- Starter: \`$STARTER_SHA\`"
             if [[ "$NEEDED" == "true" ]]; then
               echo "- Status: the starter is synchronized and the release record is on \`main\`."
-              echo "- Next: npm publication and Cloud promotion are continuing in the **Publish · Promote to Cloud** job of this run."
+              echo "- Release is continuing in the **Publish · Promote to Cloud** job. Review **Stage npm packages** and approve **npm-production** in [Publish packages]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/workflows/publish-packages.yml)."
             elif [[ "$CLOUD_COMPLETE" == "true" ]]; then
               echo "- Status: this exact pair was already the stable release; nothing is left to do."
             else
               echo "- Status: this exact pair was already recorded; its interrupted publication was restarted."
-              echo "- Next: npm publication and Cloud promotion are continuing in the **Publish · Promote to Cloud** job of this run."
+              echo "- Release is continuing in the **Publish · Promote to Cloud** job. Review **Stage npm packages** and approve **npm-production** in [Publish packages]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/workflows/publish-packages.yml)."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -803,6 +804,7 @@ jobs:
             echo "::error::Package publication did not start for $RECORD_SHA."
             exit 1
           fi
+          echo "::notice::Review the staging summary and approve npm-production at $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$publish_run. This observer stops after 40 minutes. Check the publishing run before retrying."
           conclusion="$(run_conclusion thallylabs/thally "$publish_run")"
           if [[ "$conclusion" != "success" ]]; then
             echo "::error::Package publication run $publish_run ended with \"${conclusion:-a result GitHub did not return}\". Inspect it, then run Full release again."

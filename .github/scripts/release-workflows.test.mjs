@@ -72,7 +72,7 @@ test("starts only from a reviewed stable-record merge or an operator recovery", 
   assert.equal(workflow.jobs.plan.outputs.release_sha, "${{ steps.source.outputs.sha }}");
   assert.equal(workflow.jobs.plan.outputs.has_packages, "${{ steps.package-plan.outputs.has_packages }}");
   assert.equal(workflow.jobs.plan.outputs.plan_sha256, "${{ steps.package-plan.outputs.plan_sha256 }}");
-  assert.deepEqual(workflow.jobs.publish.needs, ["plan", "verify", "test", "attest"]);
+  assert.deepEqual(workflow.jobs.publish.needs, ["plan", "verify", "test", "stage", "attest"]);
   assert.match(workflow.jobs.plan.steps[0].run, /refs\/heads\/main/);
   assert.match(
     workflow.jobs.plan.steps.find(
@@ -109,7 +109,7 @@ test("packs once, without privilege, before the minimal OIDC publish job", () =>
   assert.equal(workflow.jobs.publish.environment, "npm-production");
   assert.equal(workflow.jobs.publish.permissions["id-token"], "write");
   assert.equal(verify.if, "needs.plan.outputs.has_packages == 'true'");
-  assert.equal(publish.if, "needs.plan.outputs.has_packages == 'true'");
+  assert.equal(publish.if, "needs.plan.outputs.has_packages == 'true' && !inputs.stage_only");
   assert.deepEqual(
     verify.steps.map((step) => step.name).slice(-3),
     ["Pack immutable release artifacts", "Clean-install the selected tarballs", "Upload immutable release artifacts"],
@@ -204,12 +204,12 @@ test("no release job restores a dependency or build cache", () => {
 
 test("attestation and publication both require the pack job and every test shard", () => {
   const { attest, publish } = workflow.jobs;
-  assert.deepEqual(attest.needs, ["plan", "verify", "test"]);
-  assert.deepEqual(publish.needs, ["plan", "verify", "test", "attest"]);
+  assert.deepEqual(attest.needs, ["plan", "verify", "test", "stage"]);
+  assert.deepEqual(publish.needs, ["plan", "verify", "test", "stage", "attest"]);
   // A status function such as always() would let a job run past a failed or
   // skipped dependency; the plain condition keeps the implicit success().
   for (const job of [attest, publish]) {
-    assert.equal(job.if, "needs.plan.outputs.has_packages == 'true'");
+    assert.equal(job.if, "needs.plan.outputs.has_packages == 'true' && !inputs.stage_only");
   }
   assert.doesNotMatch(workflow.jobs.handoff.if, /always\(\)|failure\(\)|cancelled\(\)/);
   assert.ok(workflow.jobs.handoff.needs.includes("publish"));
@@ -226,7 +226,7 @@ test("no job after packing can act unless every test shard passed", () => {
     return seen;
   };
   const gated = Object.keys(workflow.jobs).filter((id) => !["plan", "test", "verify"].includes(id));
-  assert.deepEqual(gated.sort(), ["attest", "handoff", "publish"]);
+  assert.deepEqual(gated.sort(), ["attest", "handoff", "publish", "stage"]);
   for (const id of gated) {
     assert.ok(ancestors(id).has("test"), id);
     assert.doesNotMatch(workflow.jobs[id].if ?? "", /always\(\)|failure\(\)|cancelled\(\)|success\(\)/, id);
@@ -1125,8 +1125,8 @@ test("rechecks complete historical upgrades before artifact attestation and npm 
   assert.equal(steps[gate]["working-directory"], "release-source");
   assert.match(steps[gate].run, /BASE_SHA/);
   assert.match(steps[gate].run, /download/);
-  assert.deepEqual(workflow.jobs.attest.needs, ["plan", "verify", "test"]);
-  assert.deepEqual(workflow.jobs.publish.needs, ["plan", "verify", "test", "attest"]);
+  assert.deepEqual(workflow.jobs.attest.needs, ["plan", "verify", "test", "stage"]);
+  assert.deepEqual(workflow.jobs.publish.needs, ["plan", "verify", "test", "stage", "attest"]);
 });
 
 test("waits on other workflow runs without failing on a transient GitHub error", () => {
@@ -1161,5 +1161,88 @@ test("waits on other workflow runs without failing on a transient GitHub error",
         }
       }
     }
+  }
+});
+
+test("stages the immutable upload before any promotion, including recovery", () => {
+  const { verify, stage, attest, publish } = workflow.jobs;
+  assert.equal(workflow.concurrency.queue, "max");
+  assert.equal(workflow.on.workflow_dispatch.inputs.stage_only.default, true);
+  assert.match(workflow["run-name"], /inputs.stage_only && 'Stage packages only'/);
+  assert.match(jobScript(fullReleaseWorkflow.jobs.release), /-f stage_only=false/);
+  assert.deepEqual(stage.needs, ["plan", "verify", "test"]);
+  assert.equal(stage.if, verify.if);
+  assert.deepEqual(stage.permissions, { contents: "read" });
+  assert.equal(stage.environment, undefined);
+  assert.doesNotMatch(JSON.stringify(stage), /secrets\.|id-token|GH_TOKEN|NODE_AUTH_TOKEN|npm publish/);
+  assert.equal(verify.outputs.artifact_id, "${{ steps.upload.outputs.artifact-id }}");
+  assert.equal(namedStep(verify, "Upload immutable release artifacts").id, "upload");
+  for (const job of [stage, attest, publish]) {
+    const download = job.steps.find(step => step.uses?.startsWith("actions/download-artifact@"));
+    assert.deepEqual(download.with, {
+      "artifact-ids": "${{ needs.verify.outputs.artifact_id }}",
+      "merge-multiple": true,
+      "digest-mismatch": "error",
+      path: ".release-artifacts",
+    });
+    assert.equal(job["continue-on-error"], undefined);
+    for (const step of job.steps) assert.equal(step["continue-on-error"], undefined);
+  }
+  const smoke = namedStep(stage, "Install and smoke test the release");
+  assert.equal(smoke.env.RELEASE_SHA, "${{ needs.plan.outputs.release_sha }}");
+  assert.equal(smoke.env.EXPECTED_PLAN_SHA256, "${{ needs.plan.outputs.plan_sha256 }}");
+  assert.match(smoke.run, /stage-release\.mjs/);
+  assert.equal(stage.outputs.manifest_sha256, "${{ steps.smoke.outputs.manifest_sha256 }}");
+  assert.equal(publish.permissions.actions, "read");
+  assert.equal(namedStep(publish, "Match the staged manifest").env.STAGED_SHA256,
+    "${{ needs.stage.outputs.manifest_sha256 }}");
+  const names = publish.steps.map(step => step.name);
+  assert.equal(names[0], "Require npm production approval");
+  assert.deepEqual(names.slice(-2), ["Match the staged manifest", "Publish and verify exact tarballs"]);
+});
+
+test("production requires the current environment reviewer and the staged manifest bytes", () => {
+  const { publish } = workflow.jobs;
+  const dir = mkdtempSync(join(tmpdir(), "npm-approval-"));
+  try {
+    const policy = { name: "npm-production", id: 43, can_admins_bypass: false,
+      protection_rules: [{ type: "required_reviewers", reviewers: [{ type: "User", reviewer: { id: 7 } }] }] };
+    const approved = { state: "approved", user: { type: "User", id: 7 }, environments: [{ name: policy.name, id: policy.id }] };
+    const script = namedStep(publish, "Require npm production approval").run;
+    const review = (history, config = policy) => spawnSync("bash", ["-c", `
+      gh() {
+        case "$2" in
+          repos/test/source/environments/npm-production) echo "$POLICY";;
+          repos/test/source/actions/runs/12/approvals) echo "$HISTORY";;
+          *) exit 1;;
+        esac
+      }
+      ${script}`], {
+      cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH, GITHUB_REPOSITORY: "test/source",
+        GITHUB_RUN_ID: "12", POLICY: JSON.stringify(config), HISTORY: JSON.stringify(history) },
+    });
+    const pass = review([approved]);
+    assert.equal(pass.status, 0, pass.stderr);
+    for (const history of [[], [{ ...approved, state: "rejected" }], [approved, { ...approved, state: "rejected" }],
+      [{ ...approved, user: { type: "Bot", id: 7 } }], [{ ...approved, user: { type: "User", id: 8 } }],
+      [{ ...approved, environments: [{ name: "npm-production", id: 42 }] }],
+      [{ ...approved, environments: [{ name: "other", id: 43 }] }]]) {
+      assert.notEqual(review(history).status, 0);
+    }
+    assert.notEqual(review([approved], { ...policy, can_admins_bypass: true }).status, 0);
+    assert.notEqual(review([approved], { ...policy, protection_rules: [] }).status, 0);
+    mkdirSync(join(dir, ".release-artifacts"));
+    const path = join(dir, ".release-artifacts/manifest.json");
+    writeFileSync(path, "abc");
+    const check = (digest) => spawnSync("bash", ["-c", namedStep(publish, "Match the staged manifest").run], {
+      cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH, STAGED_SHA256: digest },
+    });
+    const digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert.equal(check(digest).status, 0);
+    assert.notEqual(check("").status, 0);
+    writeFileSync(path, "different");
+    assert.notEqual(check(digest).status, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

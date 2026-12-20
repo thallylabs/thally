@@ -299,10 +299,10 @@ jobs:
           The full-release controller merges this PR only after CI verifies the
           exact head against an unchanged \`main\` base. A manual promotion leaves
           it open for maintainer review. Either merge automatically starts
-          **Publish packages**, which tests, publishes, verifies every registry
-          artifact, then dispatches this immutable record to \`thally-cloud\` for
-          its baseline rebuild, probes, and promotion gates. Manual **Publish
-          packages** dispatch remains an idempotent recovery path.
+          **Publish packages**. Review its **Stage npm packages** summary
+          and approve **npm-production** to publish the tested tarballs.
+          Registry verification must succeed before the managed handoff.
+          Manual dispatch defaults to a staging-only rehearsal.
           EOF
 
           # Reuse only an OPEN pull request from this repository. A release
