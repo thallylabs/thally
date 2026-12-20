@@ -113,6 +113,25 @@ Modified or unverifiable framework files require review; the updater never
 guesses an old version or changes the manifest alone. Automated workflows can
 require the complete-update capability with `--require-complete`.
 
+A release may name individual CI files for refresh. The updater checks their
+exact bytes against your recorded starter, including line endings. It can add
+a new file when neither your project nor the previous starter has it. It never
+deletes these files. A local edit, deletion or name collision stops the update
+and prints a comparison against the pinned release. This check also runs when
+the release is already current and opts into refreshes.
+
+If you maintain custom CI, save your work on a branch. Compare the reported
+paths, including any untracked files. To apply the framework update, first
+match the reported files to the reviewed target on that branch. Run
+`thally starter update --apply --require-complete`, then reapply the changes
+you want to keep. Review the whole diff and run CI before merging. Future
+updates will flag intentional differences for review again.
+
+If a weekly job cannot push workflow changes, use the same command locally
+with the latest CLI. Push the entire change with an account authorized to
+write workflows. A local update does not confirm publication or passing CI.
+Keep the prior branch intact until the update pull request passes.
+
 Use this command, or the template's **Update Thally framework** workflow, for
 customer sites. **Sync Thally runtime** is the canonical starter maintainer
 workflow and cannot run against a customer repository.

@@ -137,6 +137,31 @@ describe('complete update capability', () => {
     expect(updateStarterProject).toHaveBeenCalledWith({ targetDir: process.cwd(), apply: true, confirmed: true })
   })
 
+  it('blocks a complete update and offers a pinned diff even at the recorded release', async () => {
+    const sha = 'a'.repeat(40)
+    const current = { ...release, source: { ...release.source, repository: 'thallylabs/starter', commitSha: sha } }
+    updateStarterProject.mockResolvedValue({
+      ...result, previousRelease: current, targetRelease: current,
+      plan: { ...result.plan, copyPaths: [], ownerReviewPaths: ['.github/workflows/ci.yml'] },
+    })
+    const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    expect(await runStarterCommand(parseArgs(['starter', 'update', '--apply', '--require-complete']))).toBe(1)
+    const message = output.mock.calls.map(([value]) => value).join('')
+    expect(message).toContain('No files changed')
+    expect(message).toContain(`git fetch --no-tags https://github.com/thallylabs/starter.git ${sha}`)
+    expect(message).toContain("git diff -R FETCH_HEAD -- '.github/workflows/ci.yml'")
+    expect(message).not.toMatch(/already current|provenance advanced/)
+  })
+
+  it('distinguishes planned from applied refreshes and explains workflow push recovery', () => {
+    const plan = { ...result.plan, pristineRefreshPaths: ['.github/workflows/ci.yml'] }
+    expect(formatStarterUpdateResult({ ...result, plan })).toContain('Planned owner file refreshes')
+    const applied = formatStarterUpdateResult({ ...result, plan, applied: true })
+    expect(applied).toContain('Refreshed owner files')
+    expect(applied).toContain('permission to write GitHub workflows')
+    expect(applied).toContain('thally starter update --apply --require-complete')
+  })
+
   it('rejects unknown flags even when invoked directly before any mutation', async () => {
     await expect(runStarterCommand(parseArgs(['starter', 'update', '--apply', '--unknown']))).rejects.toThrow('Unknown starter update option')
     expect(updateStarterProject).not.toHaveBeenCalled()

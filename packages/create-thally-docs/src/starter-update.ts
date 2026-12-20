@@ -30,6 +30,7 @@ import {
   captureTargetPrecondition,
   mergeStarterOwnershipContracts,
   parseStarterReleaseManifest,
+  planStarterOwnerRefresh,
   planStarterRuntimeSync,
   readStarterReleaseManifest,
   starterManifestSha256,
@@ -359,14 +360,9 @@ export async function updateStarterProject(
   }
   assertForwardRelease(previousRelease, targetRelease, releases)
 
-  if (!base.recoveredProvenance && previousRelease.source.commitSha === targetRelease.source.commitSha) {
-    return {
-      previousRelease,
-      targetRelease,
-      plan: EMPTY_PLAN,
-      isUpToDate: true,
-      applied: false,
-    }
+  const sameRelease = !base.recoveredProvenance && previousRelease.source.commitSha === targetRelease.source.commitSha
+  if (sameRelease && !parseStarterReleaseManifest(downstreamManifest, targetRelease).ownership.pristineRefreshEligible?.length) {
+    return { previousRelease, targetRelease, plan: EMPTY_PLAN, isUpToDate: true, applied: false }
   }
   if (options.apply && !options.confirmed) {
     throw new Error('Pass explicit confirmation before applying a starter update.')
@@ -382,10 +378,25 @@ export async function updateStarterProject(
   })
 
   try {
-    await download(oldStarterDir, previousRelease)
+    if (!sameRelease) await download(oldStarterDir, previousRelease)
     await download(newStarterDir, targetRelease)
-    const oldManifest = readStarterReleaseManifest(oldStarterDir, previousRelease)
     const newManifest = readStarterReleaseManifest(newStarterDir, targetRelease)
+    if (sameRelease) {
+      // Previous updaters advanced provenance while leaving CI behind. Only
+      // inspect the opted-in files and never write against an unproven base.
+      const owner = planStarterOwnerRefresh(newStarterDir, newStarterDir, options.targetDir, newManifest.ownership)
+      if (readDownstreamManifest(options.targetDir, manifestPath) !== downstreamManifest) {
+        throw new Error('The project starter manifest changed during update planning.')
+      }
+      return {
+        previousRelease,
+        targetRelease,
+        plan: { ...EMPTY_PLAN, ...owner },
+        isUpToDate: !owner.ownerReviewPaths?.length,
+        applied: false,
+      }
+    }
+    const oldManifest = readStarterReleaseManifest(oldStarterDir, previousRelease)
     const ownership = mergeStarterOwnershipContracts(
       oldManifest.ownership,
       newManifest.ownership,
@@ -430,7 +441,7 @@ export async function updateStarterProject(
     plan.conflictPaths = [...new Set([...plan.conflictPaths, ...manual.conflicts.map((conflict) => conflict.path)])].sort()
     plan.manualReviewPaths = manual.conflicts.map((conflict) => conflict.path)
 
-    if (!options.apply) {
+    if (!options.apply || plan.ownerReviewPaths?.length) {
       return {
         previousRelease,
         targetRelease,
@@ -460,6 +471,7 @@ export async function updateStarterProject(
       ownership,
       {
         confirmed: true,
+        oldStarterDir,
         manualMutations: { ...manual, targetPreconditions: manualPreconditions },
         provenance: {
           sourcePath: join(newStarterDir, manifestPath),

@@ -11,7 +11,7 @@ import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { downloadStarter } from './download.js';
 import { STABLE_SCAFFOLD_RELEASE, SUPPORTED_SCAFFOLD_RELEASES, type ScaffoldRelease } from './release.js';
-import { classifyStarterPath, mergeStarterOwnershipContracts, readStarterReleaseManifest } from './starter-sync.js';
+import { classifyStarterPath, isPristineRefreshPath, mergeStarterOwnershipContracts, readStarterReleaseManifest } from './starter-sync.js';
 import { updateStarterProject, type StarterUpdateDownload } from './starter-update.js';
 
 /** Immutable candidate and trusted historical baselines used by release gates. */
@@ -120,10 +120,24 @@ export async function verifyScaffoldUpgrades(options: UpgradeCanaryOptions): Pro
       writeFileSync(packagePath, `${JSON.stringify(packageJson, null, 2)}\n`);
       const before = files(customer);
       const plan = await updateStarterProject({ targetDir: customer, targetRelease: target, releases: catalog, download });
-      if (plan.plan.conflictPaths.length) throw new Error(`Historical upgrade conflicts: ${base.id}`);
-      await updateStarterProject({ targetDir: customer, targetRelease: target, releases: catalog, download, apply: true, confirmed: true });
+      if (plan.plan.conflictPaths.length || plan.plan.ownerReviewPaths?.length) throw new Error(`Historical upgrade conflicts: ${base.id}`);
+      const applied = await updateStarterProject({ targetDir: customer, targetRelease: target, releases: catalog, download, apply: true, confirmed: true });
+      if (!applied.applied && !applied.isUpToDate) throw new Error(`Historical upgrade incomplete: ${base.id}`);
       const after = files(customer);
-      for (const [path, bytes] of before) if (path !== target.source.manifestPath && classifyStarterPath(path, ownership) === 'protected' && !after.get(path)?.equals(bytes)) throw new Error(`Upgrade changed owner bytes: ${path}`);
+      const refresh = new Set(plan.plan.pristineRefreshPaths);
+      // Compare the complete owner inventory, including additions and deletions.
+      // Only the exact target bytes for a planned, opted-in refresh may differ.
+      for (const path of new Set([...before.keys(), ...after.keys(), ...targetFiles.keys()])) {
+        if (path === target.source.manifestPath || classifyStarterPath(path, ownership) !== 'protected') continue;
+        if (isPristineRefreshPath(path, ownership) && targetFiles.has(path)) {
+          const expected = targetFiles.get(path)!;
+          if (!after.get(path)?.equals(expected) || (!before.get(path)?.equals(expected) && !refresh.has(path))) {
+            throw new Error(`Upgrade did not deliver planned owner bytes: ${path}`);
+          }
+        } else if (!isDeepStrictEqual(before.get(path), after.get(path))) {
+          throw new Error(`Upgrade changed owner bytes: ${path}`);
+        }
+      }
       for (const path of new Set([...targetFiles.keys(), ...after.keys()])) if (classifyStarterPath(path, ownership) === 'syncable' && (!targetFiles.has(path) || !after.has(path) || !targetFiles.get(path)!.equals(after.get(path)!))) throw new Error(`Upgrade runtime differs from candidate: ${path}`);
       if (JSON.parse(readFileSync(packagePath, 'utf8')).name !== 'customer-upgrade-canary') throw new Error('Upgrade lost independent package customization.');
       // Compare every package field other than the independently owned name;
