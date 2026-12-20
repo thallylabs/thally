@@ -299,10 +299,10 @@ jobs:
           The full-release controller merges this PR only after CI verifies the
           exact head against an unchanged \`main\` base. A manual promotion leaves
           it open for maintainer review. Either merge automatically starts
-          **Publish packages**. Review its **Stage npm packages** summary
-          and approve **npm-production** to publish the tested tarballs.
-          Registry verification must succeed before the managed handoff.
-          Manual dispatch defaults to a staging-only rehearsal.
+          **Publish packages**. It verifies npm prereleases and starts managed
+          staging sync. Test the deployed staging feature before promoting it.
+          The platform release publishes the corresponding stable packages
+          and starts the managed scaffold handoff automatically.
           EOF
 
           # Reuse only an OPEN pull request from this repository. A release

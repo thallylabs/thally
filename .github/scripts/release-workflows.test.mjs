@@ -74,12 +74,6 @@ test("starts only from a reviewed stable-record merge or an operator recovery", 
   assert.equal(workflow.jobs.plan.outputs.plan_sha256, "${{ steps.package-plan.outputs.plan_sha256 }}");
   assert.deepEqual(workflow.jobs.publish.needs, ["plan", "verify", "test", "stage", "attest"]);
   assert.match(workflow.jobs.plan.steps[0].run, /refs\/heads\/main/);
-  assert.match(
-    workflow.jobs.plan.steps.find(
-      (step) => step.name === "Classify immutable scaffold handoff",
-    ).run,
-    /stable-scaffold-release\.json/,
-  );
   const sourceStep = workflow.jobs.plan.steps.find(
     (step) => step.name === "Resolve immutable release source",
   );
@@ -109,7 +103,7 @@ test("packs once, without privilege, before the minimal OIDC publish job", () =>
   assert.equal(workflow.jobs.publish.environment, "npm-production");
   assert.equal(workflow.jobs.publish.permissions["id-token"], "write");
   assert.equal(verify.if, "needs.plan.outputs.has_packages == 'true'");
-  assert.equal(publish.if, "needs.plan.outputs.has_packages == 'true' && !inputs.stage_only");
+  assert.equal(publish.if, "needs.plan.outputs.has_packages == 'true' && (github.event_name == 'push' || inputs.channel == 'staging')");
   assert.deepEqual(
     verify.steps.map((step) => step.name).slice(-3),
     ["Pack immutable release artifacts", "Clean-install the selected tarballs", "Upload immutable release artifacts"],
@@ -132,7 +126,7 @@ test("packs once, without privilege, before the minimal OIDC publish job", () =>
   const publishScript = publish.steps.map((step) => step.run ?? "").join("\n");
   assert.match(publishScript, /publish-release-artifacts\.mjs/);
   assert.doesNotMatch(publishScript, /npm ci|npm test|npm pack|--workspace/);
-  assert.match(publishScript, /EXPECTED_PLAN_SHA256/);
+  assert.match(publishScript, /"\$PLAN" --staging/);
 });
 
 test("runs the release suite beside packing, on the same source and toolchain", () => {
@@ -209,10 +203,10 @@ test("attestation and publication both require the pack job and every test shard
   // A status function such as always() would let a job run past a failed or
   // skipped dependency; the plain condition keeps the implicit success().
   for (const job of [attest, publish]) {
-    assert.equal(job.if, "needs.plan.outputs.has_packages == 'true' && !inputs.stage_only");
+    assert.equal(job.if, "needs.plan.outputs.has_packages == 'true' && (github.event_name == 'push' || inputs.channel == 'staging')");
   }
   assert.doesNotMatch(workflow.jobs.handoff.if, /always\(\)|failure\(\)|cancelled\(\)/);
-  assert.ok(workflow.jobs.handoff.needs.includes("publish"));
+  assert.ok(workflow.jobs.handoff.needs.includes("production"));
 });
 
 test("no job after packing can act unless every test shard passed", () => {
@@ -225,8 +219,8 @@ test("no job after packing can act unless every test shard passed", () => {
     for (const parent of needsOf(id)) if (!seen.has(parent)) { seen.add(parent); ancestors(parent, seen); }
     return seen;
   };
-  const gated = Object.keys(workflow.jobs).filter((id) => !["plan", "test", "verify"].includes(id));
-  assert.deepEqual(gated.sort(), ["attest", "handoff", "publish", "stage"]);
+  const gated = Object.keys(workflow.jobs).filter((id) => !["plan", "test", "verify", "authorize", "production", "handoff"].includes(id));
+  assert.deepEqual(gated.sort(), ["attest", "publish", "registry", "stage", "sync"]);
   for (const id of gated) {
     assert.ok(ancestors(id).has("test"), id);
     assert.doesNotMatch(workflow.jobs[id].if ?? "", /always\(\)|failure\(\)|cancelled\(\)|success\(\)/, id);
@@ -245,8 +239,8 @@ test("the shard runner reads its timings from beside the trusted script", async 
 
 test("mints a narrowed Cloud workflow token only after publish succeeds", () => {
   const handoff = workflow.jobs.handoff;
-  assert.deepEqual(handoff.needs, ["plan", "publish"]);
-  assert.equal(handoff.if, "needs.plan.outputs.should_handoff == 'true'");
+  assert.deepEqual(handoff.needs, ["authorize", "production"]);
+  assert.equal(handoff.if, "needs.authorize.outputs.should_handoff == 'true'");
   assert.equal(handoff.environment, "release-control");
   assert.deepEqual(handoff.permissions, { contents: "read" });
 
@@ -407,7 +401,7 @@ test("computes and correlates releases from frozen source commits", () => {
   assert.match(controllerScript, /commits\?path=.*stable-scaffold-release\.json/);
   assert.match(controllerScript, /candidate_record/);
   assert.match(controllerScript, /-f release_commit_sha="\$RECORD_SHA"/);
-  assert.match(controllerScript, /display_title == \$title/);
+  assert.match(controllerScript, /displayTitle == .*Publish packages · \$REQUEST_ID/);
   assert.match(controllerScript, /actor\.login == \$actor/);
   assert.match(controllerScript, /scaffold-production · automated/);
   assert.match(controllerScript, /event=repository_dispatch/);
@@ -529,57 +523,42 @@ test("the blocking stage fails unless the starter synchronization succeeds", () 
   assert.match(required.run, /gh run cancel "\$PROMOTION_RUN_ID" --repo thallylabs\/thally/);
 });
 
-test("splits the controller into a blocking stage and a publication tail", () => {
+test("ends the controller at verified staging with a read-only observer", () => {
   assert.deepEqual(Object.keys(fullReleaseWorkflow.jobs), ["release", "publication"]);
   const blocking = fullReleaseWorkflow.jobs.release;
   const tail = fullReleaseWorkflow.jobs.publication;
-  const tailCondition =
-    "needs.release.outputs.needed == 'true' || needs.release.outputs.cloud_complete != 'true'";
-
-  // The blocking stage ends at the merged record and never waits on the tail.
-  assert.deepEqual(blocking.steps.map((step) => step.name).slice(-4), [
+  assert.deepEqual(blocking.steps.map(step => step.name).slice(-4), [
     "Resolve the published release record",
     "Re-drive an interrupted stable release",
     "Resolve the active release",
     "Write blocking-stage summary",
   ]);
-  assert.doesNotMatch(jobScript(blocking), /--workflow publish-packages\.yml|display_title == \$title/);
-  assert.match(namedStep(blocking, "Write blocking-stage summary").run, /continuing in the \*\*Publish · Promote to Cloud\*\* job/);
-  assert.equal(tail.name, "Publish · Promote to Cloud");
+  const resume = namedStep(blocking, "Re-drive an interrupted stable release");
+  assert.equal(resume.if, "steps.stable.outputs.needed == 'false' && steps.stable.outputs.cloud_complete != 'true'");
+  assert.match(resume.run, /gh workflow run publish-packages\.yml/);
+  assert.match(resume.run, /--ref main/);
+  assert.match(resume.run, /-f request_id="\$REQUEST_ID"/);
+  assert.match(resume.run, /-f channel=staging/);
+  assert.match(resume.run, /-f release_commit_sha="\$RECORD_SHA"/);
+  assert.doesNotMatch(jobScript(blocking), /--workflow publish-packages\.yml|stage_only|channel=production|Publish packages ·/);
+  assert.match(namedStep(blocking, "Write blocking-stage summary").run, /Verify npm staging/);
 
-  // A tail failure fails the run: it depends only on the blocking stage, is
-  // never skipped or tolerated, and no step ignores an error except the two
-  // warning-only steps that start the hosted toolchain sync early.
   assert.equal(tail.needs, "release");
+  assert.equal(tail.name, "Verify npm staging");
   assert.equal(tail.if, undefined);
+  assert.equal(tail.environment, undefined);
+  assert.deepEqual(tail.permissions, { actions: "read", contents: "read" });
+  assert.doesNotMatch(JSON.stringify(tail), /secrets\.|create-github-app-token|thally-cloud|sync-public-toolchain|promote-scaffold-release|npm-production/);
   for (const job of [blocking, tail]) {
     assert.equal(job["continue-on-error"], undefined);
-    assert.equal(job.environment, "release-control");
+    assert.ok(job.steps.every(step => step["continue-on-error"] === undefined));
     assert.match(namedStep(job, "Reject non-main dispatches").run, /refs\/heads\/main/);
   }
-  assert.ok(blocking.steps.every((step) => step["continue-on-error"] === undefined));
-  assert.deepEqual(
-    tail.steps.filter((step) => step["continue-on-error"] !== undefined).map((step) => step.id),
-    ["early-toolchain-token", "early-toolchain"],
-  );
-  assert.deepEqual(tail.steps.map((step) => [step.name, step.if]), [
+  assert.deepEqual(tail.steps.map(step => [step.name, step.if]), [
     ["Reject non-main dispatches", undefined],
-    ["Mint the publication observer token", tailCondition],
-    ["Mint the early toolchain sync token", tailCondition],
-    ["Start the Cloud toolchain sync early", tailCondition],
-    ["Wait for npm publication", tailCondition],
-    ["Mint the Cloud observer token", tailCondition],
-    ["Wait for exact Cloud production handoff", tailCondition],
-    ["Mint the Cloud observer token (wait 2)", "steps.cloud-wait-1.outputs.concluded == 'false'"],
-    ["Keep waiting for the Cloud production handoff (wait 2)", "steps.cloud-wait-1.outputs.concluded == 'false'"],
-    ["Mint the Cloud observer token (wait 3)", "steps.cloud-wait-2.outputs.concluded == 'false'"],
-    ["Keep waiting for the Cloud production handoff (wait 3)", "steps.cloud-wait-2.outputs.concluded == 'false'"],
+    ["Wait for npm staging", "needs.release.outputs.needed == 'true' || needs.release.outputs.cloud_complete != 'true'"],
     ["Write release summary", undefined],
   ]);
-
-  // Only identifiers cross the job boundary. The tail mints its own tokens
-  // and cannot see a step output of the blocking stage. Its observers are
-  // read-only; the early toolchain token is pinned by its own test.
   assert.deepEqual(blocking.outputs, {
     needed: "${{ steps.stable.outputs.needed }}",
     cloud_complete: "${{ steps.stable.outputs.cloud_complete }}",
@@ -592,412 +571,105 @@ test("splits the controller into a blocking stage and a publication tail", () =>
     starter_sha: "${{ steps.release.outputs.stable_starter_sha || steps.starter.outputs.starter_sha }}",
   });
   assert.doesNotMatch(JSON.stringify(blocking.outputs), /token/i);
-  const tailText = JSON.stringify(tail);
-  assert.doesNotMatch(tailText, /steps\.(?:coordinator|release|stable|starter|published|active-release|sync|promotion)\./);
-  for (const [name, repository] of [
-    ["Mint the publication observer token", "thally"],
-    ["Mint the Cloud observer token", "thally-cloud"],
-    ["Mint the Cloud observer token (wait 2)", "thally-cloud"],
-    ["Mint the Cloud observer token (wait 3)", "thally-cloud"],
-  ]) {
-    const token = namedStep(tail, name);
-    assert.match(token.uses, /actions\/create-github-app-token@[0-9a-f]{40}/);
-    assert.equal(token.with.repositories, repository);
-    assert.equal(token.with["permission-actions"], "read");
-    assert.equal(token.with["permission-contents"], "read");
-    assert.equal(token.with["private-key"], "${{ secrets.RELEASE_COORDINATOR_PRIVATE_KEY }}");
-  }
-  const publication = namedStep(tail, "Wait for npm publication");
-  assert.deepEqual(publication.env, {
-    GH_TOKEN: "${{ steps.publication-observer.outputs.token }}",
+  const wait = namedStep(tail, "Wait for npm staging");
+  assert.deepEqual(wait.env, {
+    GH_TOKEN: "${{ github.token }}",
     IS_NEW_RELEASE: "${{ needs.release.outputs.needed }}",
     RECORD_SHA: "${{ needs.release.outputs.record_sha }}",
-    RELEASE_ID: "${{ needs.release.outputs.release_id }}",
     REQUEST_ID: "${{ needs.release.outputs.request_id }}",
   });
-  assert.match(publication.run, /conclusion="\$\(run_conclusion thallylabs\/thally "\$publish_run"\)"/);
-  assert.match(publication.run, /if \[\[ "\$conclusion" != "success" \]\]; then\n[^\n]*::error::[^\n]*\n\s+exit 1/);
-  assert.match(publication.run, /if \[\[ -z "\$publish_attempt" \]\]; then\n[^\n]*::error::[^\n]*\n\s+exit 1/);
-  const cloud = namedStep(tail, "Wait for exact Cloud production handoff");
-  assert.equal(cloud.env.GH_TOKEN, "${{ steps.cloud-observer.outputs.token }}");
-  assert.equal(cloud.env.EXPECTED_TITLE, "${{ steps.publication.outputs.expected_cloud_title }}");
-  // The staged Cloud wait has its own tests below; a concluded failure
-  // still fails the step.
-  assert.match(cloud.run, /if \[\[ "\$conclusion" != "success" \]\]; then\n[^\n]*::error::[^\n]*\n\s+exit 1/);
+  assert.ok(wait["timeout-minutes"] > 0 && wait["timeout-minutes"] < tail["timeout-minutes"]);
 });
 
-test("starts the hosted toolchain sync early without gating publication", () => {
-  const tail = fullReleaseWorkflow.jobs.publication;
-  const names = tail.steps.map((step) => step.name);
-  const token = namedStep(tail, "Mint the early toolchain sync token");
-  const start = namedStep(tail, "Start the Cloud toolchain sync early");
-
-  // Started before the npm wait, so it overlaps publication instead of
-  // following it, and only after the main-only guard.
-  assert.ok(names.indexOf("Reject non-main dispatches") < names.indexOf(token.name));
-  assert.equal(names.indexOf(start.name), names.indexOf(token.name) + 1);
-  assert.equal(names.indexOf("Wait for npm publication"), names.indexOf(start.name) + 1);
-
-  // Warning-only: neither step can fail the job, and nothing later reads
-  // either one, so they gate nothing.
-  assert.equal(token["continue-on-error"], true);
-  assert.equal(start["continue-on-error"], true);
-  for (const later of tail.steps.slice(names.indexOf(start.name) + 1)) {
-    assert.doesNotMatch(JSON.stringify(later), /early-toolchain/, later.name);
-  }
-
-  // The narrowest token that can dispatch one Cloud workflow.
-  assert.equal(token.id, "early-toolchain-token");
-  assert.equal(token.uses, "actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1");
-  assert.deepEqual(token.with, {
-    "client-id": "${{ vars.RELEASE_COORDINATOR_CLIENT_ID }}",
-    "private-key": "${{ secrets.RELEASE_COORDINATOR_PRIVATE_KEY }}",
-    owner: "${{ github.repository_owner }}",
-    repositories: "thally-cloud",
-    "permission-actions": "write",
-  });
-
-  // The source is the runtime commit the release record pins, the commit
-  // the Cloud promotion verifies. Values arrive only through env.
-  assert.deepEqual(start.env, {
-    GH_TOKEN: "${{ steps.early-toolchain-token.outputs.token }}",
-    RUNTIME_SHA: "${{ needs.release.outputs.runtime_sha }}",
-  });
-  assert.doesNotMatch(start.run, /\$\{\{/);
-  assert.match(start.run, /\[\[ ! "\$RUNTIME_SHA" =~ \^\[0-9a-f\]\{40\}\$ \]\]/);
-  assert.match(start.run, /early_request="early-\$\{GITHUB_RUN_ID\}-\$\{GITHUB_RUN_ATTEMPT\}"/);
-  assert.match(start.run, /repos\/thallylabs\/thally-cloud\/actions\/workflows\/sync-public-toolchain\.yml\/dispatches/);
-
-  // Dispatch only: no waiting, polling, or failing exit.
-  assert.doesNotMatch(start.run, /gh run (?:watch|view|list)|\bsleep\b|exit 1|set -e/);
-  assert.match(start.run, /exit 0\n?$/);
-});
-
-test("the early toolchain sync start warns instead of failing", () => {
-  const { run } = namedStep(fullReleaseWorkflow.jobs.publication, "Start the Cloud toolchain sync early");
-  const directory = mkdtempSync(join(tmpdir(), "early-toolchain-"));
-  const calls = join(directory, "calls");
-  // A stand-in `gh` that records its arguments and request body, then
-  // succeeds or fails as the case requires.
-  writeFileSync(
-    join(directory, "gh"),
-    `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${calls}"\ncat >> "${calls}"\nexit "\${FAKE_GH_STATUS:-0}"\n`,
-    { mode: 0o755 },
-  );
-  const sha = "0123456789abcdef0123456789abcdef01234567";
-  const execute = (env) => {
-    rmSync(calls, { force: true });
-    const result = spawnSync("bash", ["-c", run], {
-      encoding: "utf8",
-      env: {
-        PATH: `${directory}:${process.env.PATH}`,
-        GITHUB_RUN_ID: "123",
-        GITHUB_RUN_ATTEMPT: "2",
-        GH_TOKEN: "token",
-        RUNTIME_SHA: sha,
-        ...env,
-      },
-    });
-    const recorded = existsSync(calls) ? readFileSync(calls, "utf8") : "";
-    return { ...result, recorded };
-  };
-
-  try {
-    const started = execute({});
-    assert.equal(started.status, 0);
-    assert.doesNotMatch(started.stdout, /::warning::/);
-    const newline = started.recorded.indexOf("\n");
-    const args = started.recorded.slice(0, newline);
-    const body = started.recorded.slice(newline + 1);
-    assert.equal(args, "api --method POST repos/thallylabs/thally-cloud/actions/workflows/sync-public-toolchain.yml/dispatches --input -");
-    assert.deepEqual(JSON.parse(body), {
-      ref: "main",
-      inputs: { source_sha: sha, request_id: "early-123-2" },
-    });
-
-    const rejected = execute({ FAKE_GH_STATUS: "1" });
-    assert.equal(rejected.status, 0);
-    assert.match(rejected.stdout, /::warning::Could not start the Cloud toolchain sync early/);
-
-    for (const runtime of ["", "main", sha.slice(0, 12), `${sha}\nx`]) {
-      const invalid = execute({ RUNTIME_SHA: runtime });
-      assert.equal(invalid.status, 0, runtime);
-      assert.match(invalid.stdout, /::warning::Did not start the Cloud toolchain sync early/, runtime);
-      assert.equal(invalid.recorded, "", runtime);
-    }
-
-    const untokened = execute({ GH_TOKEN: "" });
-    assert.equal(untokened.status, 0);
-    assert.match(untokened.stdout, /::warning::Could not mint a token/);
-    assert.equal(untokened.recorded, "");
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
-
-/** The Cloud wait stages of the publication tail, in step order. */
-const cloudWaitStages = () =>
-  fullReleaseWorkflow.jobs.publication.steps.filter((step) => /^cloud-wait-\d+$/.test(step.id ?? ""));
-/** The part of a stage script shared by every stage. */
-const sharedWait = (run) => run.slice(offsetOf(run, /^# Bounded wait:/m));
-
-test("splits the Cloud wait into bounded stages, each with a fresh read-only token", () => {
-  const tail = fullReleaseWorkflow.jobs.publication;
-  const names = tail.steps.map((step) => step.name);
-  const stages = cloudWaitStages();
-  const count = Number(stages[0].env.WAIT_STAGES);
-  assert.ok(count >= 2);
-  assert.equal(stages.length, count);
-  const firstMint = namedStep(tail, "Mint the Cloud observer token");
-  assert.deepEqual(firstMint.with, {
-    "client-id": "${{ vars.RELEASE_COORDINATOR_CLIENT_ID }}",
-    "private-key": "${{ secrets.RELEASE_COORDINATOR_PRIVATE_KEY }}",
-    owner: "${{ github.repository_owner }}",
-    repositories: "thally-cloud",
-    "permission-actions": "read",
-    "permission-contents": "read",
-  });
-  // The first stage starts only after npm completes, as before.
-  assert.ok(names.indexOf("Wait for npm publication") < names.indexOf(firstMint.name));
-
-  stages.forEach((stage, index) => {
-    const number = index + 1;
-    assert.equal(stage.id, `cloud-wait-${number}`);
-    assert.equal(Number(stage.env.WAIT_STAGE), number);
-    assert.equal(Number(stage.env.WAIT_STAGES), count);
-    assert.doesNotMatch(stage.run, /\$\{\{/);
-
-    // Every stage is preceded by its own mint, with exactly the first
-    // observer's read-only scope from the same pinned action.
-    const mint = tail.steps[tail.steps.indexOf(stage) - 1];
-    assert.equal(mint.uses, firstMint.uses);
-    assert.match(mint.uses, /^actions\/create-github-app-token@[0-9a-f]{40}$/);
-    assert.deepEqual(mint.with, firstMint.with);
-    assert.equal(mint.if, stage.if);
-    assert.equal(stage.env.GH_TOKEN, `\${{ steps.${mint.id}.outputs.token }}`);
-
-    // A later stage runs only when the previous one handed off a run still
-    // in progress, reuses the first stage's run id, and never looks it up.
-    if (number === 1) {
-      assert.equal(stage.name, "Wait for exact Cloud production handoff");
-      assert.equal(mint.id, "cloud-observer");
-      assert.equal(stage.env.EXPECTED_TITLE, "${{ steps.publication.outputs.expected_cloud_title }}");
-      assert.match(stage.run, /promote-scaffold-release\.yml\/runs/);
-      assert.ok(
-        offsetOf(stage.run, /echo "run_id=\$cloud_run" >> "\$GITHUB_OUTPUT"/) < offsetOf(stage.run, /^# Bounded wait:/m),
-      );
-    } else {
-      assert.equal(stage.if, `steps.cloud-wait-${number - 1}.outputs.concluded == 'false'`);
-      assert.equal(stage.env.CLOUD_RUN, "${{ steps.cloud-wait-1.outputs.run_id }}");
-      assert.equal(stage.env.EXPECTED_TITLE, undefined);
-      assert.doesNotMatch(stage.run, /gh api|display_title|\/runs\?/);
-      assert.match(stage.run, /cloud_run="\$CLOUD_RUN"\nif \[\[ ! "\$cloud_run" =~ \^\[0-9\]\+\$ \]\]; then/);
-    }
-    // Each stage runs the same bounded wait.
-    assert.equal(sharedWait(stage.run), sharedWait(stages[0].run));
-  });
-
-  // Each stage's reads fit inside one token's hour: the budget, and the
-  // step's own backstop above it, are both below sixty minutes.
-  const budget = Number(stages[0].env.STAGE_BUDGET_MINUTES);
-  for (const stage of stages) {
-    assert.equal(Number(stage.env.STAGE_BUDGET_MINUTES), budget);
-    assert.ok(budget < stage["timeout-minutes"], stage.name);
-    assert.ok(stage["timeout-minutes"] < 60, stage.name);
-  }
-
-  // The #379 pattern, bounded by the budget: the watch only waits and its
-  // status is ignored, the conclusion is read separately, a good read resets
-  // the failure count, and only ten failed reads in a row give up.
-  const wait = sharedWait(stages[0].run);
-  assert.match(wait, /deadline=\$\(\(started \+ STAGE_BUDGET_MINUTES \* 60\)\)/);
-  assert.match(wait, /timeout "\$remaining" gh run watch "\$cloud_run" --repo thallylabs\/thally-cloud >&2 \|\| true/);
-  assert.match(wait, /if state="\$\(\n\s+gh run view "\$cloud_run" --repo thallylabs\/thally-cloud --json status,conclusion/);
-  assert.match(wait, /\)"; then\n\s+failures=0\n/);
-  assert.match(wait, /if \[\[ "\$failures" -ge 10 \]\]; then\n\s+result="unreadable"/);
-  assert.doesNotMatch(wait, /--exit-status/);
-  // Only the stages read their results; the mints read them only to share
-  // their stage's condition (checked above).
-  for (const step of tail.steps.filter((candidate) => !stages.includes(candidate))) {
-    assert.doesNotMatch(JSON.stringify({ ...step, if: undefined }), /cloud-wait-/, step.name);
-  }
-});
-
-test("the publication job outlasts every step's bound, counting each Cloud stage at its budget", () => {
-  const tail = fullReleaseWorkflow.jobs.publication;
-  const stages = cloudWaitStages();
-  const bounded = [
-    "Mint the early toolchain sync token",
-    "Start the Cloud toolchain sync early",
-    "Wait for npm publication",
-    ...tail.steps.filter((step) => /^cloud-observer/.test(step.id ?? "")).map((step) => step.name),
-    ...stages.map((step) => step.name),
-  ];
-  for (const name of bounded) {
-    assert.ok(Number.isInteger(namedStep(tail, name)["timeout-minutes"]), name);
-  }
-  // A slow but healthy release ends with the final stage's clear error,
-  // not with the job being cancelled.
-  const total = tail.steps.reduce(
-    (sum, step) => sum + (stages.includes(step) ? Number(step.env.STAGE_BUDGET_MINUTES) : step["timeout-minutes"] ?? 0),
-    0,
-  );
-  assert.ok(tail["timeout-minutes"] >= total, `${tail["timeout-minutes"]} < ${total}`);
-  // The npm observer is minted at the start of the job; everything that uses
-  // it finishes inside its hour.
-  const steps = tail.steps.map((step) => step.name);
-  const npmToken = tail.steps
-    .slice(steps.indexOf("Mint the publication observer token") + 1, steps.indexOf("Wait for npm publication") + 1)
-    .reduce((sum, step) => sum + step["timeout-minutes"], 0);
-  assert.ok(npmToken < 60, `${npmToken}`);
-});
-
-test("each Cloud wait stage concludes, hands off, or fails with what it knows", () => {
-  const stages = cloudWaitStages();
-  const budgetSeconds = Number(stages[0].env.STAGE_BUDGET_MINUTES) * 60;
-  const directory = mkdtempSync(join(tmpdir(), "cloud-wait-"));
-  const bin = join(directory, "bin");
+test("observes the exact staging run and requires its managed sync dispatch", t => {
+  const wait = namedStep(fullReleaseWorkflow.jobs.publication, "Wait for npm staging");
+  const root = mkdtempSync(join(tmpdir(), "staging-observer-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, "bin");
   mkdirSync(bin);
-  const file = (name) => join(directory, name);
-  const script = (name, body) => writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
-  // A fake clock: `date` reads it, `sleep` advances it, and `timeout`
-  // advances it as if the watch it bounds ran for WATCH_SECONDS (at most
-  // the limit it was given).
-  script("date", `cat "${file("clock")}"`);
-  script("sleep", `echo $(( $(cat "${file("clock")}") + \${1%s} )) > "${file("clock")}"`);
-  script(
-    "timeout",
-    `printf 'timeout %s\\n' "$1" >> "${file("calls")}"
-limit="$1"; shift
-ran="\${WATCH_SECONDS:-$limit}"; [[ "$ran" -gt "$limit" ]] && ran="$limit"
-echo $(( $(cat "${file("clock")}") + ran )) > "${file("clock")}"
-"$@"`,
-  );
-  // `gh` answers run views from a queue whose last answer repeats.
-  script(
-    "gh",
-    `printf '%s\\n' "$*" >> "${file("calls")}"
-case "$1 $2" in
-  "run watch") exit "\${WATCH_STATUS:-0}" ;;
-  "run view")
-    line="$(head -n 1 "${file("views")}")"
-    if [[ "$(wc -l < "${file("views")}")" -gt 1 ]]; then
-      tail -n +2 "${file("views")}" > "${file("views")}.next"
-      mv "${file("views")}.next" "${file("views")}"
-    fi
-    [[ "$line" == fail ]] && exit 1
-    printf '%s\\n' "$line" ;;
-  "api repos/thallylabs/thally-cloud/actions/workflows/promote-scaffold-release.yml/runs?event=workflow_dispatch&per_page=100")
-    printf '%s' "$RUNS_JSON" ;;
-  *) exit 2 ;;
-esac`,
-  );
-  const title = "scaffold-production · automated · handoff-1-1 · 2026-11-24.a · abc";
-  const runs = JSON.stringify({
-    workflow_runs: [
-      { id: 111, display_title: "another release", actor: { login: "coordinator" } },
-      { id: 555, display_title: title, actor: { login: "someone-else" } },
-      { id: 987, display_title: title, actor: { login: "coordinator" } },
-    ],
-  });
-  const start = 1_000_000;
-  const execute = (stage, views, env = {}) => {
-    writeFileSync(file("clock"), `${start}\n`);
-    writeFileSync(file("views"), `${views.join("\n")}\n`);
-    writeFileSync(file("output"), "");
-    rmSync(file("calls"), { force: true });
-    const result = spawnSync("bash", ["-c", stages[stage - 1].run], {
-      encoding: "utf8",
-      // A stage that never ends fails here instead of hanging the suite.
-      timeout: 20_000,
+  const sha = "a".repeat(40);
+  // Execute the real jq filters against competing push and dispatch runs.
+  writeFileSync(join(bin, "gh"), `#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  "run list --repo thallylabs/thally --workflow publish-packages.yml --branch main --event "*)
+    if [[ ! -f "$HOME/looked-up" ]]; then touch "$HOME/looked-up"; exit 1; fi
+    [[ "$*" == *"--event $EVENT "* ]] || exit 2
+    jq -r "\${!#}" <<< "$RUNS" ;;
+  "run watch "*)
+    echo "$3" >> "$HOME/watched"
+    exit 1 ;;
+  "run view "*" --json status,conclusion "*)
+    echo "completed/$CONCLUSION" ;;
+  "run view "*" --json jobs "*)
+    jq -r "\${!#}" <<< "$JOBS" ;;
+  *) exit 3 ;;
+esac
+`, { mode: 0o755 });
+  writeFileSync(join(bin, "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  function execute({ event = "push", conclusion = "success", sync = "success" } = {}) {
+    const output = join(root, "output");
+    rmSync(output, { force: true });
+    const result = spawnSync("bash", ["-c", wait.run], {
+      encoding: "utf8", timeout: 10_000,
       env: {
-        PATH: `${bin}:${process.env.PATH}`,
-        GITHUB_OUTPUT: file("output"),
-        GH_TOKEN: "token",
-        STAGE_BUDGET_MINUTES: stages[stage - 1].env.STAGE_BUDGET_MINUTES,
-        WAIT_STAGE: String(stage),
-        WAIT_STAGES: String(stages.length),
-        ...(stage === 1
-          ? { COORDINATOR_ACTOR: "coordinator", EXPECTED_TITLE: title, RELEASE_ID: "2026-11-24.a", RUNS_JSON: runs }
-          : { CLOUD_RUN: "987" }),
-        ...env,
+        HOME: root, PATH: `${bin}:${process.env.PATH}`, GITHUB_OUTPUT: output,
+        GITHUB_SERVER_URL: "https://github.com", GITHUB_REPOSITORY: "thallylabs/thally",
+        IS_NEW_RELEASE: String(event === "push"), RECORD_SHA: sha, REQUEST_ID: "full-123-1",
+        EVENT: event, CONCLUSION: conclusion,
+        RUNS: JSON.stringify([
+          { databaseId: 9, headSha: "b".repeat(40), displayTitle: "Publish packages · full-123-10" },
+          { databaseId: 10, headSha: sha, displayTitle: "Publish packages" },
+          { databaseId: 11, headSha: "c".repeat(40), displayTitle: "Publish packages · full-123-1" },
+        ]),
+        JOBS: JSON.stringify({ jobs: [
+          { name: "Plan package release", conclusion: "success" },
+          { name: "Start managed staging sync", conclusion: sync },
+        ] }),
       },
     });
-    const calls = existsSync(file("calls")) ? readFileSync(file("calls"), "utf8").trim().split("\n") : [];
-    return {
-      ...result,
-      calls,
-      views: calls.filter((call) => call.startsWith("run view")).length,
-      elapsed: Number(readFileSync(file("clock"), "utf8")) - start,
-      outputs: Object.fromEntries(
-        readFileSync(file("output"), "utf8").trim().split("\n").filter(Boolean).map((line) => line.split("=")),
-      ),
-    };
-  };
-
-  try {
-    // Stage 1 finds the run and sees it conclude, even when the watch and
-    // one read fail.
-    const concluded = execute(1, ["fail", "completed/success"], { WATCH_STATUS: "1" });
-    assert.equal(concluded.status, 0, concluded.stdout);
-    assert.deepEqual(concluded.outputs, { run_id: "987", concluded: "true" });
-    assert.equal(concluded.views, 2);
-    assert.equal(concluded.calls.filter((call) => call.startsWith("api ")).length, 1);
-    assert.doesNotMatch(concluded.stdout, /::error::/);
-
-    // Its budget runs out while the run is still going: it hands off with the
-    // run id, having never waited past the budget by more than one poll.
-    const handedOff = execute(1, ["in_progress/"], { WATCH_SECONDS: "600" });
-    assert.equal(handedOff.status, 0, handedOff.stdout);
-    assert.deepEqual(handedOff.outputs, { run_id: "987", concluded: "false" });
-    assert.match(handedOff.stdout, /::notice::.*actions\/runs\/987 is still running after wait 1 of 3/);
-    assert.ok(handedOff.views > 1);
-    assert.ok(handedOff.elapsed >= budgetSeconds && handedOff.elapsed <= budgetSeconds + 30, `${handedOff.elapsed}`);
-    for (const call of handedOff.calls.filter((line) => line.startsWith("timeout "))) {
-      assert.ok(Number(call.split(" ")[1]) <= budgetSeconds, call);
-    }
-
-    // The next stage reuses that run id without a lookup and sees it conclude.
-    const resumed = execute(2, ["in_progress/", "completed/success"], {
-      CLOUD_RUN: handedOff.outputs.run_id,
-      WATCH_SECONDS: "60",
-    });
-    assert.equal(resumed.status, 0, resumed.stdout);
-    assert.deepEqual(resumed.outputs, { concluded: "true" });
-    assert.ok(resumed.calls.every((call) => !call.startsWith("api ")));
-    assert.ok(resumed.calls.some((call) => call.startsWith("run watch 987 ")));
-
-    // A concluded failure still fails, as before.
-    const failed = execute(2, ["completed/failure"]);
-    assert.equal(failed.status, 1);
-    assert.match(failed.stdout, /::error::Cloud scaffold promotion run 987 ended with "failure"/);
-    assert.deepEqual(failed.outputs, {});
-
-    // Reads that keep failing are not a timeout: ten in a row give up with
-    // the existing error, even before the budget is spent.
-    const unreadable = execute(2, ["fail"], { WATCH_SECONDS: "1" });
-    assert.equal(unreadable.status, 1);
-    assert.match(unreadable.stdout, /::error::Cloud scaffold promotion run 987 ended with "a result GitHub did not return"/);
-    assert.equal(unreadable.views, 10);
-    assert.ok(unreadable.elapsed < budgetSeconds);
-    assert.deepEqual(unreadable.outputs, {});
-
-    // The final stage running out says where the promotion is still running.
-    const exhausted = execute(stages.length, ["in_progress/"]);
-    assert.equal(exhausted.status, 1);
-    assert.match(
-      exhausted.stdout,
-      new RegExp(`::error::Cloud scaffold promotion run https://github\\.com/thallylabs/thally-cloud/actions/runs/987 is still running after ${stages.length * budgetSeconds / 60} minutes\\. Let it finish, then run Full release again`),
-    );
-    assert.deepEqual(exhausted.outputs, {});
-
-    // A later stage without a run id fails before calling GitHub.
-    const missing = execute(2, ["completed/success"], { CLOUD_RUN: "" });
-    assert.equal(missing.status, 1);
-    assert.deepEqual(missing.calls, []);
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
+    return { ...result, output: existsSync(output) ? readFileSync(output, "utf8") : "" };
   }
+  for (const [event, runId] of [["push", 10], ["workflow_dispatch", 11]]) {
+    const result = execute({ event });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.output, `publish_run=${runId}\n`);
+  }
+  assert.equal(readFileSync(join(root, "watched"), "utf8"), "10\n11\n");
+  for (const options of [{ conclusion: "failure" }, { sync: "skipped" }, { sync: "failure" }]) {
+    const result = execute(options);
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(result.output, "");
+    assert.match(result.stdout, /::error::/);
+  }
+});
+
+test("the release summary separates staged packages from completed production", t => {
+  const summary = namedStep(fullReleaseWorkflow.jobs.publication, "Write release summary");
+  const root = mkdtempSync(join(tmpdir(), "staging-summary-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  function render(complete) {
+    const output = join(root, String(complete));
+    const result = spawnSync("bash", ["-c", summary.run], {
+      encoding: "utf8",
+      env: {
+        GITHUB_STEP_SUMMARY: output, EXISTING_CLOUD_COMPLETE: String(complete),
+        NEW_RELEASE_ID: complete ? "" : "new-id", EXISTING_RELEASE_ID: "existing-id",
+        RUNTIME_SHA: "runtime", STARTER_SHA: "starter", STAGING_RUN: complete ? "" : "42",
+        GITHUB_SERVER_URL: "https://github.com", GITHUB_REPOSITORY: "thallylabs/thally",
+      },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return readFileSync(output, "utf8");
+  }
+  const staged = render(false);
+  assert.match(staged, /new-id/);
+  assert.match(staged, /npm staging passed.*actions\/runs\/42.*continues asynchronously/);
+  assert.match(staged, /production promotion/i);
+  const live = render(true);
+  assert.match(live, /existing-id/);
+  assert.match(live, /already promoted to production/);
+  assert.doesNotMatch(live, /npm staging passed|actions\/runs/);
 });
 
 test("accepts a pending starter commit only for the controller's merging dispatch", () => {
@@ -1029,7 +701,6 @@ test("accepts a pending starter commit only for the controller's merging dispatc
 });
 
 test("never merges a release record before its starter commit is on starter main", () => {
-  const steps = promotionWorkflow.jobs.promote.steps;
   const merge = namedStep(promotionWorkflow.jobs.promote, "Merge after CI succeeds");
   assert.equal(merge.env.STARTER_SHA, "${{ steps.sources.outputs.starter_sha }}");
   assert.match(
@@ -1137,7 +808,7 @@ test("waits on other workflow runs without failing on a transient GitHub error",
   const helper = /run_conclusion\(\) \{\n\s+local repo="\$1" run="\$2" failures=0 state\n\s+while \[\[ "\$failures" -lt 10 \]\]; do\n\s+gh run watch "\$run" --repo "\$repo" >&2 \|\| true\n/;
   const waits = [
     [fullReleaseWorkflow.jobs.release, "Wait for the merged release record"],
-    [fullReleaseWorkflow.jobs.publication, "Wait for npm publication"],
+    [fullReleaseWorkflow.jobs.publication, "Wait for npm staging"],
     [promotionWorkflow.jobs.promote, "Merge after CI succeeds"],
   ];
   for (const [job, name] of waits) {
@@ -1164,85 +835,54 @@ test("waits on other workflow runs without failing on a transient GitHub error",
   }
 });
 
-test("stages the immutable upload before any promotion, including recovery", () => {
-  const { verify, stage, attest, publish } = workflow.jobs;
-  assert.equal(workflow.concurrency.queue, "max");
-  assert.equal(workflow.on.workflow_dispatch.inputs.stage_only.default, true);
-  assert.match(workflow["run-name"], /inputs.stage_only && 'Stage packages only'/);
-  assert.match(jobScript(fullReleaseWorkflow.jobs.release), /-f stage_only=false/);
+test("rehearsal smoke tests both package sets without publishing", () => {
+  const { stage, plan, verify } = workflow.jobs;
+  const channel = workflow.on.workflow_dispatch.inputs.channel;
+  assert.equal(channel.default, "rehearsal");
+  assert.deepEqual(channel.options, ["rehearsal", "staging", "production"]);
   assert.deepEqual(stage.needs, ["plan", "verify", "test"]);
-  assert.equal(stage.if, verify.if);
   assert.deepEqual(stage.permissions, { contents: "read" });
   assert.equal(stage.environment, undefined);
-  assert.doesNotMatch(JSON.stringify(stage), /secrets\.|id-token|GH_TOKEN|NODE_AUTH_TOKEN|npm publish/);
-  assert.equal(verify.outputs.artifact_id, "${{ steps.upload.outputs.artifact-id }}");
-  assert.equal(namedStep(verify, "Upload immutable release artifacts").id, "upload");
-  for (const job of [stage, attest, publish]) {
-    const download = job.steps.find(step => step.uses?.startsWith("actions/download-artifact@"));
-    assert.deepEqual(download.with, {
-      "artifact-ids": "${{ needs.verify.outputs.artifact_id }}",
-      "merge-multiple": true,
-      "digest-mismatch": "error",
-      path: ".release-artifacts",
-    });
-    assert.equal(job["continue-on-error"], undefined);
-    for (const step of job.steps) assert.equal(step["continue-on-error"], undefined);
-  }
-  const smoke = namedStep(stage, "Install and smoke test the release");
-  assert.equal(smoke.env.RELEASE_SHA, "${{ needs.plan.outputs.release_sha }}");
-  assert.equal(smoke.env.EXPECTED_PLAN_SHA256, "${{ needs.plan.outputs.plan_sha256 }}");
-  assert.match(smoke.run, /stage-release\.mjs/);
-  assert.equal(stage.outputs.manifest_sha256, "${{ steps.smoke.outputs.manifest_sha256 }}");
-  assert.equal(publish.permissions.actions, "read");
-  assert.equal(namedStep(publish, "Match the staged manifest").env.STAGED_SHA256,
-    "${{ needs.stage.outputs.manifest_sha256 }}");
-  const names = publish.steps.map(step => step.name);
-  assert.equal(names[0], "Require npm production approval");
-  assert.deepEqual(names.slice(-2), ["Match the staged manifest", "Publish and verify exact tarballs"]);
+  assert.equal(namedStep(stage, "Download staging candidate").with["artifact-ids"], "${{ needs.verify.outputs.artifact_id }}");
+  assert.equal(namedStep(stage, "Exercise staged CLI and MCP together").env.NPM_CHANNEL, "staging");
+  for (const job of [plan, verify]) assert.match(jobScript(job), /--include-pending/);
+  assert.equal(jobScript(stage).match(/stage-release\.mjs/g).length, 2);
+  assert.doesNotMatch(jobScript(stage), /npm publish|gh workflow/);
 });
 
-test("production requires the current environment reviewer and the staged manifest bytes", () => {
-  const { publish } = workflow.jobs;
-  const dir = mkdtempSync(join(tmpdir(), "npm-approval-"));
-  try {
-    const policy = { name: "npm-production", id: 43, can_admins_bypass: false,
-      protection_rules: [{ type: "required_reviewers", reviewers: [{ type: "User", reviewer: { id: 7 } }] }] };
-    const approved = { state: "approved", user: { type: "User", id: 7 }, environments: [{ name: policy.name, id: policy.id }] };
-    const script = namedStep(publish, "Require npm production approval").run;
-    const review = (history, config = policy) => spawnSync("bash", ["-c", `
-      gh() {
-        case "$2" in
-          repos/test/source/environments/npm-production) echo "$POLICY";;
-          repos/test/source/actions/runs/12/approvals) echo "$HISTORY";;
-          *) exit 1;;
-        esac
-      }
-      ${script}`], {
-      cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH, GITHUB_REPOSITORY: "test/source",
-        GITHUB_RUN_ID: "12", POLICY: JSON.stringify(config), HISTORY: JSON.stringify(history) },
-    });
-    const pass = review([approved]);
-    assert.equal(pass.status, 0, pass.stderr);
-    for (const history of [[], [{ ...approved, state: "rejected" }], [approved, { ...approved, state: "rejected" }],
-      [{ ...approved, user: { type: "Bot", id: 7 } }], [{ ...approved, user: { type: "User", id: 8 } }],
-      [{ ...approved, environments: [{ name: "npm-production", id: 42 }] }],
-      [{ ...approved, environments: [{ name: "other", id: 43 }] }]]) {
-      assert.notEqual(review(history).status, 0);
+test("staging checks exact bytes, registry smoke and unchanged production before dispatch", () => {
+  const { publish, registry, sync } = workflow.jobs;
+  assert.equal(namedStep(publish, "Download exact prereleases").with["artifact-ids"], "${{ needs.stage.outputs.staging_id }}");
+  assert.equal(namedStep(publish, "Match the staged manifest").env.STAGED_SHA256, "${{ needs.stage.outputs.staging_digest }}");
+  assert.match(jobScript(publish), /sha256sum -c -/);
+  assert.deepEqual(registry.needs, ["plan", "verify", "stage", "publish"]);
+  assert.equal(registry.environment, undefined);
+  assert.match(jobScript(registry), /npm-release-channel\.mjs verify/);
+  assert.match(jobScript(workflow.jobs.production), /npm-release-channel\.mjs stable/);
+  assert.deepEqual(sync.needs, ["plan", "registry"]);
+  assert.match(jobScript(sync), /sync-public-toolchain\.yml/);
+  assert.match(jobScript(sync), /staging_run_id=.*GITHUB_RUN_ID/);
+  assert.match(jobScript(sync), /staging_receipt=.*RECEIPT/);
+});
+
+test("only the managed production release restores tested stable bytes, with no npm approval", () => {
+  const { authorize, production } = workflow.jobs;
+  assert.equal(authorize.if, "github.event_name == 'workflow_dispatch' && inputs.channel == 'production' && github.ref == 'refs/heads/main'");
+  assert.equal(authorize.environment, "release-control");
+  assert.match(jobScript(authorize), /npm-release-channel\.mjs authorize/);
+  assert.equal(production.needs, "authorize");
+  assert.equal(production.permissions["id-token"], "write");
+  assert.equal(production.environment, "npm-production");
+  for (const job of [authorize, production]) {
+    assert.doesNotMatch(jobScript(job), /npm (ci|test|pack)|pending_deployments|approval|--staging/);
+    const restored = job.steps.filter(step => step.uses?.startsWith("actions/download-artifact"));
+    assert.equal(restored.length, job === authorize ? 3 : 1);
+    for (const step of restored) {
+      assert.equal(step.with["run-id"], "${{ inputs.staging_run_id }}");
+      assert.equal(step.with["digest-mismatch"], "error");
     }
-    assert.notEqual(review([approved], { ...policy, can_admins_bypass: true }).status, 0);
-    assert.notEqual(review([approved], { ...policy, protection_rules: [] }).status, 0);
-    mkdirSync(join(dir, ".release-artifacts"));
-    const path = join(dir, ".release-artifacts/manifest.json");
-    writeFileSync(path, "abc");
-    const check = (digest) => spawnSync("bash", ["-c", namedStep(publish, "Match the staged manifest").run], {
-      cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH, STAGED_SHA256: digest },
-    });
-    const digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-    assert.equal(check(digest).status, 0);
-    assert.notEqual(check("").status, 0);
-    writeFileSync(path, "different");
-    assert.notEqual(check(digest).status, 0);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
   }
+  assert.equal(namedStep(production, "Match the staged manifest").env.STAGED_SHA256, "${{ needs.authorize.outputs.manifest_sha256 }}");
+  assert.match(jobScript(production), /sha256sum -c -/);
+  assert.match(jobScript(production), /publish-release-artifacts\.mjs .release-artifacts/);
 });

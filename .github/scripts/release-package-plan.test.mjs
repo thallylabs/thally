@@ -108,3 +108,11 @@ test('fails a missing version bump, stale dependent range, or stale lockfile', (
   assert.throws(() => planPackageRelease(staleRange), /must pin @thallylabs\/migrate@1\.0\.1/)
   assert.throws(() => planPackageRelease(fixture(['cli'], { refreshLock: false })), /root package lockfile/)
 })
+
+test('a second staging release retains unpublished MCP before its new CLI', () => {
+  const inputs = fixture(['cli'])
+  const pendingNames = new Set(['@thallylabs/mcp', '@thallylabs/agent'])
+  assert.deepEqual(selectedNames(planPackageRelease({ ...inputs, pendingNames })),
+    ['@thallylabs/mcp', '@thallylabs/cli'])
+  assert.deepEqual(selectedNames(planPackageRelease(inputs)), ['@thallylabs/cli'])
+})

@@ -31,7 +31,7 @@ export function releaseTarballSpecs(manifestPath, artifacts) {
  * Prove the tarballs install without workspace links and expose real entrypoints.
  * Staging supplies the already validated manifest and a probe to run before cleanup.
  */
-export async function verifyReleaseInstall(manifestPath, { manifest, smoke } = {}) {
+export async function verifyReleaseInstall(manifestPath, { manifest, smoke, registry = false } = {}) {
   manifest ??= JSON.parse(await readFile(manifestPath, 'utf8'))
   if (manifest.schemaVersion !== 2 || !Array.isArray(manifest.packages) || manifest.packages.length === 0) {
     throw new Error('A non-empty release artifact manifest is required.')
@@ -47,7 +47,9 @@ export async function verifyReleaseInstall(manifestPath, { manifest, smoke } = {
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'thally-package-install-'))
   try {
     await writeFile(join(directory, 'package.json'), '{"name":"thally-release-install","version":"1.0.0","private":true}\n')
-    const tarballs = releaseTarballSpecs(manifestPath, manifest.packages)
+    const tarballs = registry
+      ? manifest.packages.map(pkg => pkg.name + '@' + pkg.version)
+      : releaseTarballSpecs(manifestPath, manifest.packages)
     // Staging must never pass Actions file commands or credentials into a package.
     const env = smoke ? { PATH: process.env.PATH, HOME: directory, CI: 'true' } : process.env
     const installed = spawnSync('npm', [
@@ -60,7 +62,7 @@ export async function verifyReleaseInstall(manifestPath, { manifest, smoke } = {
     for (const artifact of manifest.packages) {
       if (lock) {
         const entry = lock.packages[`node_modules/${artifact.name}`]
-        if (!entry?.resolved?.startsWith('file:') || entry.integrity !== artifact.integrity) {
+        if (!entry?.resolved?.startsWith(registry ? 'https://registry.npmjs.org/' : 'file:') || entry.integrity !== artifact.integrity) {
           throw new Error(`${artifact.name} did not install from its staged tarball.`)
         }
       }

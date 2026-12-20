@@ -1,12 +1,17 @@
 # Release the public runtime and starter
 
-Package changes on main automatically start staging. A human approves
-publication to npm. For a scaffold release, start **Full release** from the
+Package changes on main automatically publish npm prereleases to staging.
+Stable versions follow the corresponding platform production promotion. For a scaffold release, start **Full release** from the
 `thally` Actions page after runtime or starter changes merge, or run
 
 ```bash
 npm run release:full
 ```
+
+When a change includes a new `@thallylabs/core` version, first test the
+package feature on managed staging and promote it through the normal platform
+release. Then run **Full release** for the starter. Its customer-facing lockfile
+requires the stable Core version. Keep prerelease pins out of that lockfile.
 
 The workflow runs in two stages.
 
@@ -29,69 +34,50 @@ pull request while starter CI is still running. Nothing merges early:
   request and deletes its branch, so a record bound to a starter commit that
   never reached starter `main` cannot be merged by hand.
 
-**Stage 2, `Publish · Promote to Cloud`, is the asynchronous tail.** It starts
-when the record is merged. Open **Publish packages** for the record commit,
-review its staging results and approve **npm-production**. The controller
-waits for registry verification and the managed scaffold promotion. Allow
-time for approval and any hosted toolchain synchronization. It changes
-no repository itself. A failure in this stage fails the workflow run, including
-a managed promotion that is still running after the stage's wait limit; once
-that promotion finishes, dispatch **Full release** again.
+**Stage 2, `Verify npm staging`,** follows the package workflow until it
+verifies the published prereleases and starts managed staging sync. The sync
+and deployment continue separately. A green **Full release** confirms this
+handoff only. Verify the deployed staging feature before promoting it.
 
-While npm publication runs, stage 2 also starts the hosted toolchain
-synchronization for the release's runtime commit, so it overlaps publication.
-The managed promotion still ensures that synchronization before it promotes,
-so a failed early start is only a warning.
+## Package channels
 
-A failed phase stops the controller and leaves its workflow run visible for
-diagnosis. Re-running the controller is safe; already-stable inputs are a
-successful no-op.
+1. **Publish packages** plans changed public workspaces plus pending versions
+   from earlier features. It runs the full test suite, builds once, and tests
+   the exact stable tarballs in a clean installation. It creates a second set
+   with prerelease versions and matching internal dependency pins. Both sets
+   are smoke tested and attested before publication.
+2. Staging publishes only `X.Y.Z-staging.g<full-source-sha>` versions on the
+   public npm registry under the `staging` tag. These versions are publicly
+   visible. Normal stable ranges exclude them. For an exploratory install use
+   `npm install @thallylabs/mcp@staging`. For a reproducible test use the
+   exact prerelease from the staging summary. The workflow checks that
+   `latest` stayed unchanged, installs from npm, and exercises the selected
+   package entrypoints again.
+3. Managed staging receives the exact versions, source, run and integrity
+   values. It verifies the receipt independently. Its deploy uses those
+   pins even if another feature has moved the staging tag.
+4. Promoting the tested feature through the platform release triggers stable
+   publication automatically. The coordinator must prove an active release
+   on the current production commit, completed platform checks and a matching
+   staging receipt. The publisher restores the original stable tarballs,
+   verifies the manifests and prerelease integrity, publishes dependency-first
+   with `--tag latest` and verifies the result. A changed scaffold record then
+   starts the managed scaffold handoff. There is no separate npm approval.
 
-### Stage and promote npm packages
+## Recovery
 
-1. Open [Publish packages](https://github.com/thallylabs/thally/actions/workflows/publish-packages.yml)
-   for the merge. Package-only releases follow the same path. Merges without
-   publishable packages skip staging and publication. Releases queue in order.
-2. Check **Stage npm packages**. After the tests and packing pass, a fresh
-   runner downloads that upload by ID and verifies its plan, package set and
-   SHA-512 hashes. It installs the tarballs together with lifecycle scripts
-   disabled and exercises their installed entry points. CLI releases also
-   check navigation on a small docs site. The staging summary records the
-   source commit, artifact ID, manifest digest, packages and checks.
-3. Compare these values with the intended change. Download the run artifact
-   for additional testing if needed. These files are visible to readers of
-   this public repository. Staging creates no npm versions or tags.
-4. Under **Review deployments**, approve **npm-production** only if the
-   candidate is correct. Reject unexpected packages or failed validation.
-   Approval releases the whole listed set. It does not select a subset.
-5. The publisher checks the review, downloads the same attested artifact,
-   compares the staged manifest digest and rechecks each tarball before
-   publishing. Confirm every registry integrity check passed. The scaffold
-   handoff follows only a successful release-record publication.
-
-For a rehearsal, select **Run workflow** on `main`. Leave `stage_only`
-checked and supply the full SHA of the latest package change or the current
-stable record. A rehearsal stops after staging. It cannot be promoted in
-place. A production run stages its own artifact for review.
-
-A normal release waits at the GitHub environment until reviewed. **Full
-release** stops observing npm after 40 minutes. If that happens, open the
-original **Publish packages** run and check its status before restarting
-anything. The observer timing out does not cancel a waiting publication.
-Reject stale requests. A rejection requires a new dispatch. Artifacts expire after seven days. Recover expired
-or failed runs with a fresh dispatch and review the new summary.
-
-### Recovering from a failed release
-
-- **Staging failed or the candidate was rejected.** No npm upload occurs.
-  Fix the issue through a reviewed change. For a transient failure on a
-  package-only release, dispatch **Publish packages** on `main` with the
-  exact SHA and `stage_only` unchecked. Approval is still required.
-- **Publication stopped partway through the set.** Check which versions
-  reached npm. An approved retry accepts existing versions only when their
-  verified contents match. For a bad published package, prepare a corrected
-  version through the same review process. A rejected candidate cannot
-  undo versions that already reached npm.
+- **Rehearsal.** Run [Publish packages](https://github.com/thallylabs/thally/actions/workflows/publish-packages.yml)
+  on main with the exact release commit and the default `rehearsal` channel.
+  It runs tests and clean installs for both sets without writing to npm or
+  starting a managed sync. A rehearsal cannot authorize production.
+- **Staging failed.** Dispatch the workflow with `channel=staging` and the
+  latest package commit or current record commit. Failed registry verification
+  prevents managed sync. A retry checks existing packages before any new writes.
+- **Production failed.** Resume the platform release for the same tested
+  feature. A direct production dispatch cannot authorize publication.
+  The artifacts are retained for 30 days. If they expire, stage again and
+  verify the new staging run before promotion. An interrupted set may already
+  have some versions on npm. Use a new version to correct published contents.
 
 - **Stage 1 failed before the record merged.** Dispatch **Full release**
   again. The failed promotion closed its record pull request; the new run
@@ -226,8 +212,7 @@ environment in `thally` and `starter`, restricted to the `main` branch. Each
 job mints a token narrowed to only the permissions it needs; the controller
 cannot write source, and destination PR jobs cannot dispatch other workflows.
 The branch restriction is the security boundary: workflow revisions on feature
-branches cannot receive the App key. Dispatch authorizes coordination. Publishing to npm
-requires a separate environment review.
+branches cannot receive the App key. The platform release authorizes production publication for the tested set.
 
 ```bash
 export RELEASE_APP_CLIENT_ID='<github-app-client-id>'
@@ -267,12 +252,9 @@ done
 ```
 
 Keep npm trusted publishing bound to `publish-packages.yml` and the
-`npm-production` environment. Restrict that environment to the `main` branch,
-require a named maintainer as a user reviewer, and disable administrator
-bypass. Allow the initiating maintainer to review when the release has only
-one reviewer. Reviewers can be rotated in the environment settings. The job
-checks GitHub's review history against the current environment ID and
-configured user reviewers. An unprotected environment blocks publication.
-Do not add npm or cross-repository PATs. The verified package workflow mints a
-short-lived Actions-only token to hand the immutable release locator to the
-managed scaffold promotion.
+main-only `npm-production` environment. This name identifies the existing
+OIDC publisher for both channels. Leave required reviewers disabled. The
+workflow enforces separate version formats, tags and promotion conditions.
+Keep the package publisher free of long-lived registry credentials. The
+coordinator uses short-lived repository-scoped tokens for staging sync,
+read-only release verification and the managed scaffold handoff.

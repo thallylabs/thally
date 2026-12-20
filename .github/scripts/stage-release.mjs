@@ -12,7 +12,7 @@ import { verifyReleaseInstall } from './verify-release-install.mjs'
 
 // Execute installed code only in child processes. Load the MCP library surface
 // directly because the package's default entry starts an interactive server.
-async function smokePackages(packages, directory, env) {
+export async function smokePackages(packages, directory, env) {
   const names = new Set(packages.map(({ name }) => name))
   const checks = []
   function probe(label, args, expected) {
@@ -68,7 +68,7 @@ export async function stageRelease(manifestPath, expectedPlanSha256, env = proce
   }
   const files = await readdir(dirname(manifestPath), { withFileTypes: true })
   if (files.some(file => !file.isFile())) throw new Error('Only regular release files may be staged.')
-  const { manifest, manifestSha256 } = await validateReleaseArtifacts(manifestPath, expectedPlanSha256)
+  const { manifest, manifestSha256 } = await validateReleaseArtifacts(manifestPath, expectedPlanSha256, undefined, env.NPM_CHANNEL ?? 'production')
   if (manifest.plan.sourceSha !== RELEASE_SHA) throw new Error('Staged source differs from the selected release.')
   const expected = new Set([basename(manifestPath), ...manifest.packages.map(pkg => pkg.filename)])
   if (expected.size !== manifest.packages.length + 1 || files.length !== expected.size || files.some(file => !expected.has(file.name))) {

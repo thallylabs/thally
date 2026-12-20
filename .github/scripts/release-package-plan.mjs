@@ -24,7 +24,7 @@ function stableVersion(version, name) {
   return match.slice(1).map(Number)
 }
 
-function isNewerVersion(current, previous, name) {
+export function isNewerVersion(current, previous, name) {
   const next = stableVersion(current, name)
   const old = stableVersion(previous, name)
   for (let index = 0; index < next.length; index += 1) {
@@ -52,7 +52,7 @@ function requireWorkspace(workspace) {
 }
 
 /** Plan every changed publishable workspace, in dependency-first order. */
-export function planPackageRelease({ currentPackages, previousPackages, changedPaths, lockfile }) {
+export function planPackageRelease({ currentPackages, previousPackages, changedPaths, lockfile, pendingNames = new Set() }) {
   const currentByWorkspace = new Map(currentPackages.map((entry) => [entry.workspace, entry.manifest]))
   const previousByWorkspace = new Map(previousPackages.map((entry) => [entry.workspace, entry.manifest]))
   const currentByName = new Map()
@@ -83,10 +83,10 @@ export function planPackageRelease({ currentPackages, previousPackages, changedP
       }
       continue
     }
-    const disposition = current.private === true ? 'nonpublishable' : isChanged ? 'publish' : 'unchanged'
+    const disposition = current.private === true ? 'nonpublishable' : (isChanged || pendingNames.has(current.name)) ? 'publish' : 'unchanged'
     dispositions.push({ workspace, name: current.name, version: current.version, disposition })
     if (disposition !== 'publish') continue
-    if (previous && (previous.name !== current.name || !isNewerVersion(current.version, previous.version, current.name))) {
+    if (isChanged && previous && (previous.name !== current.name || !isNewerVersion(current.version, previous.version, current.name))) {
       throw new Error(`${workspace} changed without a newer package version.`)
     }
     selected.set(current.name, { workspace, name: current.name, version: current.version })
@@ -146,7 +146,7 @@ async function readCurrentPackages(rootDirectory) {
 }
 
 /** Read both manifest trees from git so the release plan never trusts event payload paths. */
-export async function createReleasePlan(rootDirectory, baseRef, sourceRef = 'HEAD') {
+export async function createReleasePlan(rootDirectory, baseRef, sourceRef = 'HEAD', includePending = false) {
   if (!/^[0-9a-f]{40}$/.test(baseRef) && baseRef !== 'HEAD^') {
     throw new Error('The release base must be an exact commit SHA or HEAD^.')
   }
@@ -163,8 +163,23 @@ export async function createReleasePlan(rootDirectory, baseRef, sourceRef = 'HEA
   }))
   const currentPackages = await readCurrentPackages(rootDirectory)
   const lockfile = JSON.parse(await readFile(join(rootDirectory, 'package-lock.json'), 'utf8'))
+  const inputs = { currentPackages, previousPackages, changedPaths, lockfile }
+  const plan = planPackageRelease(inputs)
+  // Several features can reach staging before one production promotion.
+  // Carry pending sibling versions forward under the new candidate identity.
+  const pendingNames = new Set()
+  if (includePending && plan.packages.length) {
+    for (const pkg of plan.dispositions.filter(p => p.disposition === 'unchanged')) {
+      const response = await fetch('https://registry.npmjs.org/' + encodeURIComponent(pkg.name) + '/' + pkg.version,
+        { redirect: 'error', signal: AbortSignal.timeout(30000) })
+      if (response.status === 404) pendingNames.add(pkg.name)
+      else if (!response.ok || (await response.json()).version !== pkg.version) {
+        throw new Error('Unable to verify published workspace ' + pkg.name)
+      }
+    }
+  }
   return {
-    ...planPackageRelease({ currentPackages, previousPackages, changedPaths, lockfile }),
+    ...(pendingNames.size ? planPackageRelease({ ...inputs, pendingNames }) : plan),
     baseSha,
     sourceSha,
   }
@@ -176,7 +191,7 @@ if (isMainModule(import.meta.url)) {
   const output = process.argv.includes('--output') ? argument('--output') : null
   const githubOutput = process.argv.includes('--github-output') ? argument('--github-output') : null
   if (!base || !output) throw new Error('Pass --base and --output for an immutable release plan.')
-  const plan = await createReleasePlan(process.cwd(), base)
+  const plan = await createReleasePlan(process.cwd(), base, 'HEAD', process.argv.includes('--include-pending'))
   await writeFile(output, `${JSON.stringify(plan, null, 2)}\n`)
   if (githubOutput) {
     const { appendFile } = await import('node:fs/promises')
