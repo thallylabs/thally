@@ -3,8 +3,8 @@
  * caching so unchanged packages skip redundant tsup/tsc rebuilds.
  *
  * The graph (from each package's tsup config and dependencies):
- * - core and migrate have no @thallylabs/* build-time dependencies and build
- *   concurrently.
+ * - core, migrate, and agent-scan have no @thallylabs/* build-time dependencies
+ *   and build concurrently.
  * - create-thally-docs imports @thallylabs/migrate and its declaration build
  *   needs migrate's generated types, so it builds next.
  * - mcp consumes the canonical create-thally-docs scaffold and release
@@ -47,6 +47,7 @@ export const WORKSPACE_BUILD_STAGES = [
   [
     { workspace: 'packages/core', deps: [] },
     { workspace: 'packages/migrate', deps: [] },
+    { workspace: 'packages/agent-scan', deps: [] },
   ],
   [{ workspace: 'packages/create-thally-docs', deps: ['packages/migrate'] }],
   [{ workspace: 'packages/mcp', deps: ['packages/create-thally-docs'] }],
@@ -91,15 +92,17 @@ function hashFileList(root, relativePaths) {
 }
 
 function computeSharedRootDigest(root, runtime) {
-  const tsconfigs = readdirSync(root)
-    .filter((name) => /^tsconfig(?:\.[^/]+)?\.json$/.test(name))
+  const rootConfigs = readdirSync(root)
+    .filter(
+      (name) =>
+        name === 'package.json' ||
+        name.endsWith('-lock.json') ||
+        /^tsconfig(?:\.[^/]+)?\.json$/.test(name),
+    )
     .sort()
-  const sharedPaths = [
-    'package.json',
-    'package-lock.json',
-    'scripts/build-packages.mjs',
-    ...tsconfigs,
-  ].filter((rel) => existsSync(path.resolve(root, rel)))
+  const sharedPaths = [...rootConfigs, 'scripts/build-packages.mjs'].filter((rel) =>
+    existsSync(path.resolve(root, rel)),
+  )
 
   return sha256(
     JSON.stringify([
@@ -185,14 +188,35 @@ function writeCacheRecord(root, workspace, fingerprint) {
   }
 }
 
+function resolveNpmInvocation(workspace) {
+  const npmArgs = ['run', 'build', '-w', workspace]
+  const npmExecPath = process.env.npm_execpath
+  if (npmExecPath && /\.[cm]?js$/i.test(npmExecPath) && existsSync(npmExecPath)) {
+    return { command: process.execPath, args: [npmExecPath, ...npmArgs] }
+  }
+  if (process.platform === 'win32') {
+    const bundledNpmCli = path.join(
+      path.dirname(process.execPath),
+      'node_modules',
+      'npm',
+      'bin',
+      'npm-cli.js',
+    )
+    if (existsSync(bundledNpmCli)) {
+      return { command: process.execPath, args: [bundledNpmCli, ...npmArgs] }
+    }
+    return { command: 'npm.cmd', args: npmArgs }
+  }
+  return { command: 'npm', args: npmArgs }
+}
+
 function defaultRunWorkspaceBuild(workspace, root) {
   return new Promise((resolve, reject) => {
-    const child = spawn('npm', ['run', 'build', '-w', workspace], {
+    const { command, args } = resolveNpmInvocation(workspace)
+    const child = spawn(command, args, {
       cwd: root,
       stdio: 'inherit',
-      // npm resolves via a .cmd shim on Windows, which spawn only finds
-      // through a shell.
-      shell: process.platform === 'win32',
+      shell: false,
     })
     child.on('error', reject)
     child.on('close', (code, signal) => {
