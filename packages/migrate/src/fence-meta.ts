@@ -65,9 +65,12 @@ function tokens(meta: string): MetaToken[] {
   return result
 }
 
+const fenceParser = unified().use(remarkParse)
+
 /** Drop known renderer-only knobs while retaining unknown options for explicit review. */
 export function normalizeMintlifyCodeFences(body: string, warn?: (message: string) => void): string {
-  const tree = unified().use(remarkParse).parse(body) as FenceNode
+  if (!/[`~]{3,}[^\r\n\s]*[ \t]+\S/.test(body)) return body
+  const tree = fenceParser.parse(body) as FenceNode
   const edits: Array<{ start: number; end: number; value: string }> = []
   const removed = new Set<string>()
   const unknown = new Set<string>()

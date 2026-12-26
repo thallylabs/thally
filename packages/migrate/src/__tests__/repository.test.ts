@@ -1,7 +1,7 @@
 /** End-to-end repository fixtures for platform-specific navigation and assets. */
 
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, ftruncateSync, mkdtempSync, mkdirSync, openSync, readFileSync, symlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -13,6 +13,17 @@ import { hydrateRemoteApiSpecs } from '../remote-api.js'
 import { rewriteMintlifyMountedLinks } from '../repository.js'
 import { withoutDashboardWarning } from './dashboard-warning.js'
 import { emptyTabsWithoutHiddenExemption, endpointPageId, endpointSpec, productsNavigation } from './endpoint-spec.js'
+
+/** Write a sparse file of `size` bytes with optional leading content, avoiding multi-megabyte test allocations. */
+function writeSparseFile(filePath: string, size: number, head = ''): void {
+  const descriptor = openSync(filePath, 'w')
+  try {
+    if (head) writeSync(descriptor, head)
+    ftruncateSync(descriptor, size)
+  } finally {
+    closeSync(descriptor)
+  }
+}
 
 describe('Mintlify root styles', () => {
   it('copies the implicit stylesheet and wires it into the generated config', () => {
@@ -3890,7 +3901,7 @@ describe('Mintlify repository migration', () => {
     const root = fixture()
     // Repository animations often exceed the ordinary 25MB asset budget.
     // Preserving a referenced one avoids a broken page.
-    writeFileSync(join(root, 'images', 'huge.png'), Buffer.alloc(26_000_000))
+    writeSparseFile(join(root, 'images', 'huge.png'), 26_000_000)
     writeFileSync(join(root, 'en', 'with-huge-image.mdx'), '---\ntitle: Huge image\n---\n\n![Huge](/images/huge.png)')
 
     const bundle = migrateRepository({ repositoryDir: root, sourceUrl: 'https://github.com/acme/docs' })
@@ -3902,7 +3913,7 @@ describe('Mintlify repository migration', () => {
   it('warns once when a referenced asset copied to public/ is over the 25 MiB Cloudflare limit', () => {
     const root = fixture()
     for (const name of ['one', 'two']) {
-      writeFileSync(join(root, 'images', `${name}.gif`), Buffer.alloc(26 * 1024 * 1024))
+      writeSparseFile(join(root, 'images', `${name}.gif`), 26 * 1024 * 1024)
       writeFileSync(join(root, 'en', `${name}.mdx`), `---\ntitle: ${name}\n---\n\n![Demo](/images/${name}.gif)`)
     }
 
@@ -3921,7 +3932,7 @@ describe('Mintlify repository migration', () => {
 
   it('does not warn about a referenced asset of exactly 25 MiB', () => {
     const root = fixture()
-    writeFileSync(join(root, 'images', 'limit.gif'), Buffer.alloc(26_214_400))
+    writeSparseFile(join(root, 'images', 'limit.gif'), 26_214_400)
     writeFileSync(join(root, 'en', 'limit.mdx'), '---\ntitle: Limit\n---\n\n![Demo](/images/limit.gif)')
 
     const bundle = migrateRepository({ repositoryDir: root, sourceUrl: 'https://github.com/acme/docs' })
@@ -3932,7 +3943,7 @@ describe('Mintlify repository migration', () => {
 
   it('skips an unreferenced asset over the budget without also giving the Cloudflare warning', () => {
     const root = fixture()
-    writeFileSync(join(root, 'images', 'unused.gif'), Buffer.alloc(26 * 1024 * 1024))
+    writeSparseFile(join(root, 'images', 'unused.gif'), 26 * 1024 * 1024)
 
     const bundle = migrateRepository({ repositoryDir: root, sourceUrl: 'https://github.com/acme/docs' })
 
@@ -3949,7 +3960,7 @@ describe('Mintlify repository migration', () => {
     writeFileSync(join(fernRoot, 'fern.config.json'), JSON.stringify({ organization: 'acme' }))
     writeFileSync(join(fernRoot, 'docs.yml'), 'navigation:\n  - page: Welcome\n    path: pages/welcome.mdx\n')
     writeFileSync(join(fernRoot, 'pages', 'welcome.mdx'), '---\ntitle: Welcome\n---\n\n![Demo](../assets/demo.gif)')
-    writeFileSync(join(fernRoot, 'assets', 'demo.gif'), Buffer.alloc(26 * 1024 * 1024))
+    writeSparseFile(join(fernRoot, 'assets', 'demo.gif'), 26 * 1024 * 1024)
 
     const bundle = migrateRepository({ repositoryDir: root, sourceUrl: 'https://github.com/acme/fern-docs' })
 
@@ -3960,7 +3971,7 @@ describe('Mintlify repository migration', () => {
 
   it('reports many oversized assets in one warning with the count and the first five paths', () => {
     const root = fixture()
-    for (let index = 0; index < 8; index++) writeFileSync(join(root, 'images', `big-${index}.png`), Buffer.alloc(26_000_000))
+    for (let index = 0; index < 8; index++) writeSparseFile(join(root, 'images', `big-${index}.png`), 26_000_000)
 
     const bundle = migrateRepository({ repositoryDir: root, sourceUrl: 'https://github.com/acme/docs' })
 
@@ -4076,15 +4087,15 @@ describe('Mintlify repository migration', () => {
     }))
     writeFileSync(join(root, 'introduction.mdx'), '---\ntitle: Intro\n---\n\nHello.')
     writeFileSync(join(root, 'v1', 'orphan.mdx'), '---\ntitle: Orphan\n---\n\nServed by file-based routing.')
-    for (let index = 0; index < 5000; index++) {
+    for (let index = 0; index < 50; index++) {
       writeFileSync(join(root, 'snippets', `s-${index}.mdx`), `Snippet ${index}`)
     }
 
-    const bundle = migrateRepository({ repositoryDir: root, sourceUrl: 'https://github.com/acme/docs' })
+    const bundle = migrateRepository({ repositoryDir: root, sourceUrl: 'https://github.com/acme/docs', maxSourceFiles: 50 })
 
     expect(bundle.pages.map((page) => page.id)).toContain('v1/orphan')
     expect(bundle.warnings.filter((warning) => warning.code === 'limit-reached')).toEqual([])
-  }, 90_000)
+  }, 30_000)
 
   it('bounds snippet files with their own budget and leaves pages unaffected', () => {
     const root = mkdtempSync(join(tmpdir(), 'thally-migrate-mintlify-snippet-bound-'))
@@ -4094,18 +4105,18 @@ describe('Mintlify repository migration', () => {
       navigation: { pages: ['introduction'] },
     }))
     writeFileSync(join(root, 'introduction.mdx'), '---\ntitle: Intro\n---\n\nHello.')
-    for (let index = 0; index < 5003; index++) {
+    for (let index = 0; index < 53; index++) {
       writeFileSync(join(root, 'snippets', `s-${index}.mdx`), `Snippet ${index}`)
     }
 
-    const bundle = migrateRepository({ repositoryDir: root, sourceUrl: 'https://github.com/acme/docs' })
+    const bundle = migrateRepository({ repositoryDir: root, sourceUrl: 'https://github.com/acme/docs', maxSourceFiles: 50 })
 
     expect(bundle.pages.map((page) => page.id)).toEqual(['introduction'])
     const limits = bundle.warnings.filter((warning) => warning.code === 'limit-reached')
     expect(limits).toHaveLength(1)
-    expect(limits[0].message).toContain('more than 5000 snippets')
+    expect(limits[0].message).toContain('more than 50 snippets')
     expect(limits[0].message).toContain('3 snippet file(s) were left out')
-  }, 90_000)
+  }, 30_000)
 
   it('keeps the first pages in navigation order and names what was dropped when one version alone exceeds the file budget', () => {
     const root = mkdtempSync(join(tmpdir(), 'thally-migrate-mintlify-single-version-budget-'))
@@ -5786,7 +5797,7 @@ describe('Fern repository migration', () => {
     // Oversized rather than malformed: the `yaml` parser is lenient about
     // syntax, but `readBoundedYaml` throws once a file exceeds its 20 MB cap,
     // which previously hit the bare `catch {}` and vanished without a trace.
-    writeFileSync(join(root, 'v1.yml'), `navigation:\n${'  # padding\n'.repeat(1_800_000)}`)
+    writeSparseFile(join(root, 'v1.yml'), 21_000_000, 'navigation:\n')
     const config = { versions: [{ version: 'v1', path: 'v1.yml', default: true }] }
     const projected = projectFernNavigation({ config, fernRoot: root })
     expect(projected.warnings.some((warning) => warning.message.includes('could not be read'))).toBe(true)
@@ -7277,15 +7288,18 @@ describe('cloneGitHubRepository retry', () => {
   })
 
   it('retries a transient network-class clone failure and succeeds', async () => {
+    vi.useFakeTimers()
     const targetDir = mkdtempSync(join(tmpdir(), 'thally-clone-retry-'))
     cloneOutcomes.queue.push(
       { code: 128, stderr: 'error: RPC failed; curl 56 Recv failure: Connection reset by peer' },
       { code: 0 },
     )
-    await expect(cloneGitHubRepository(
+    const result = expect(cloneGitHubRepository(
       { owner: 'acme', repo: 'docs', branch: 'main', docsDir: '', cloneUrl: 'https://github.com/acme/docs.git' },
       targetDir,
     )).resolves.toBeUndefined()
+    await vi.advanceTimersByTimeAsync(10_000)
+    await result
     expect(cloneOutcomes.queue).toHaveLength(0)
   })
 
@@ -7302,16 +7316,19 @@ describe('cloneGitHubRepository retry', () => {
   })
 
   it('gives up after exhausting all retry attempts on a repeated network-class failure', async () => {
+    vi.useFakeTimers()
     const targetDir = mkdtempSync(join(tmpdir(), 'thally-clone-retry-'))
     cloneOutcomes.queue.push(
       { code: 128, stderr: 'error: RPC failed; curl 56 Recv failure: Connection reset by peer' },
       { code: 128, stderr: 'error: RPC failed; curl 56 Recv failure: Connection reset by peer' },
       { code: 128, stderr: 'error: RPC failed; curl 56 Recv failure: Connection reset by peer' },
     )
-    await expect(cloneGitHubRepository(
+    const result = expect(cloneGitHubRepository(
       { owner: 'acme', repo: 'docs', branch: 'main', docsDir: '', cloneUrl: 'https://github.com/acme/docs.git' },
       targetDir,
     )).rejects.toThrow(/RPC failed/)
+    await vi.advanceTimersByTimeAsync(10_000)
+    await result
     expect(cloneOutcomes.queue).toHaveLength(0)
   })
 })
@@ -7463,7 +7480,7 @@ describe('Mintlify snippet inlining hardening', () => {
   }
 
   it('recognises a $-prefixed export and lists, and does not slow down on adversarial export lists', () => {
-    const { page, warnings } = snippetFixture({
+    const { warnings } = snippetFixture({
       'snippets/c.mdx': "import q from 'q';\nexport const $x = q.z;\nconst b = 1;\nexport { b };\n",
     }, "import { $x, b } from '/snippets/c.mdx';\n\nV {$x} {b}")
     expect(warnings.some((warning) => warning.message.includes('is not exported'))).toBe(false)
