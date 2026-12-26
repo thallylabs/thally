@@ -16,7 +16,9 @@ const eslintConfig = defineConfig([
     "build/**",
     "next-env.d.ts",
     "src/generated/**",
-    // Not source: the scaffolded demo and all package build output.
+    // Not source: the scaffolded demo, nested agent worktrees, and all package build output.
+    ".claude/**",
+    ".worktrees/**",
     "demo/**",
     "**/dist/**",
   ]),
