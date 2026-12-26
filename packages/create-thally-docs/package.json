@@ -1,6 +1,6 @@
 {
   "name": "create-thally-docs",
-  "version": "0.10.152",
+  "version": "0.10.153",
   "description": "Scaffold an open-source Thally docs site for people, search engines, and AI tools.",
   "type": "module",
   "engines": {
@@ -54,7 +54,7 @@
     "@clack/prompts": "^0.11.0",
     "@inquirer/prompts": "^7.0.0",
     "@thallylabs/core": "0.2.20",
-    "@thallylabs/migrate": "0.2.50",
+    "@thallylabs/migrate": "0.2.51",
     "diff": "8.0.4",
     "p-limit": "^6.1.0",
     "path-to-regexp": "6.3.0",

@@ -9,14 +9,10 @@ import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { basename, dirname, extname, posix, relative, resolve } from 'node:path'
 import postcss from 'postcss'
 import selectorParser from 'postcss-selector-parser'
-import remarkGfm from 'remark-gfm'
-import remarkMdx from 'remark-mdx'
-import remarkParse from 'remark-parse'
 import ts from 'typescript'
-import { unified } from 'unified'
 
 import { parseFrontmatter } from './frontmatter.js'
-import { functionDeclaredNames, isFunctionInitializer, maskedOutsideCode, mdxComment, normalizeHtmlComments, normalizeExplicitHeadingIds, replaceOutsideCodeAndComments, splitFrontmatterBlock } from './mdx.js'
+import { functionDeclaredNames, isFunctionInitializer, maskedOutsideCode, mdxComment, normalizeHtmlComments, normalizeExplicitHeadingIds, parseMdxAst, replaceOutsideCodeAndComments, splitFrontmatterBlock } from './mdx.js'
 import { resolveWithin } from './path.js'
 import { gateOnMount, hoistedVarNames, mountGateHelper, planInlineExtraction, scriptKindFor, unboundBuiltinTags, unboundTags } from './inline-extraction.js'
 import type { MigrationWarning, RenderedMigrationFile } from './types.js'
@@ -222,8 +218,6 @@ export function pageHasComponentWork(body: string): boolean {
   return openFence || /^[ \t]*(?:import|export)\b|\bon[A-Z]\w*\s*=|\brequire\s*\(/m.test(text)
 }
 
-// remark-gfm, like the runtime's compile and `MDX_COMPILE_OPTIONS`: a page that compiles must also parse here.
-const parser = unified().use(remarkParse).use(remarkGfm).use(remarkMdx)
 const CODE_EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs'])
 const DATA_EXTENSIONS = new Set(['.json', '.css', '.svg', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.woff', '.woff2'])
 /**
@@ -786,7 +780,8 @@ function functionValuedAttribute(node: MdxNode, declaredNames: ReadonlySet<strin
  * nodes) never reach it either.
  */
 export function propsTargetExtractedClientComponent(body: string, declaredNames: ReadonlySet<string>): boolean {
-  const tree = parser.parse(body) as MdxNode
+  if (!body.includes('{')) return false
+  const tree = parseMdxAst(body) as MdxNode
   let found = false
   walk(tree, (node) => {
     if (found || !node.name || !isConfirmedClientBoundaryTag(node.name)) return
@@ -804,7 +799,8 @@ export function propsTargetExtractedClientComponent(body: string, declaredNames:
  * cannot be confirmed.
  */
 export function hasAnyFunctionValuedProp(body: string, declaredNames: ReadonlySet<string>): boolean {
-  const tree = parser.parse(body) as MdxNode
+  if (!body.includes('{')) return false
+  const tree = parseMdxAst(body) as MdxNode
   let found = false
   walk(tree, (node) => {
     if (found || !node.name) return
@@ -823,7 +819,8 @@ export function hasAnyFunctionValuedProp(body: string, declaredNames: ReadonlySe
  * fenced code sample using the same words never counts.
  */
 export function declarationsReferenceBrowserGlobal(body: string): boolean {
-  const tree = parser.parse(body) as MdxNode
+  if (!body.includes('document') && !body.includes('window')) return false
+  const tree = parseMdxAst(body) as MdxNode
   let found = false
   function inspect(node: ts.Node): void {
     if (ts.isIdentifier(node) && (node.text === 'document' || node.text === 'window')) found = true
@@ -848,7 +845,8 @@ export function declarationsReferenceBrowserGlobal(body: string): boolean {
  * are left out: snippet imports are inlined or rewritten elsewhere.
  */
 export function unresolvedRelativeModuleSpecifiers(body: string): Array<string> {
-  const tree = parser.parse(body) as MdxNode
+  if (!body.includes('./') && !body.includes('../')) return []
+  const tree = parseMdxAst(body) as MdxNode
   const specifiers = new Set<string>()
   const add = (specifier: string): void => {
     if (/^\.\.?\//.test(specifier) && !/\.mdx?$/i.test(specifier)) specifiers.add(specifier)
@@ -1337,7 +1335,7 @@ export function createComponentMigrator(siteRoot: string, confinementRoot: strin
     const content = normalizeExplicitHeadingIds(normalizeIndentedFences(normalizeHtmlComments(parsedFrontmatter)), undefined, { keepIdComments: true })
     let tree: MdxNode
     try {
-      tree = parser.parse(content) as MdxNode
+      tree = parseMdxAst(content) as MdxNode
     } catch {
       warn(`${COMPONENT_ANALYSIS_FAILED}; its source was preserved for manual migration.`, currentFile)
       // The AST walk below is how every `@site/...`/relative component
@@ -2199,18 +2197,21 @@ export function createComponentMigrator(siteRoot: string, confinementRoot: strin
     // written and the page is excluded afterwards (repository.ts).
     const edited = applyReplacements(content, edits)
     const dynamicEdits: Array<Replacement> = []
-    try {
-      for (const { specifier: rawDynamic, start, end } of dynamicImportLiterals(edited, parser.parse(edited) as MdxNode)) {
-        if (start === undefined || end === undefined || !/^\.\.?\//.test(rawDynamic) || /\.mdx?$/i.test(rawDynamic)) continue
-        try {
-          const path = copyGraph(resolveDependency(rawDynamic, currentFile))
-          dynamicEdits.push({ start, end, value: JSON.stringify(portableSpecifier(`@/${path.replace(/^src\//, '').replace(/\\/g, '/')}`)) })
-        } catch {
-          // Not shipped: reported by the caller's exclusion check.
+    if (/\bimport\s*\(/.test(edited) && (edited.includes('./') || edited.includes('../'))) {
+      try {
+        const editedTree = edits.length === 0 ? tree : parseMdxAst(edited) as MdxNode
+        for (const { specifier: rawDynamic, start, end } of dynamicImportLiterals(edited, editedTree)) {
+          if (start === undefined || end === undefined || !/^\.\.?\//.test(rawDynamic) || /\.mdx?$/i.test(rawDynamic)) continue
+          try {
+            const path = copyGraph(resolveDependency(rawDynamic, currentFile))
+            dynamicEdits.push({ start, end, value: JSON.stringify(portableSpecifier(`@/${path.replace(/^src\//, '').replace(/\\/g, '/')}`)) })
+          } catch {
+            // Not shipped: reported by the caller's exclusion check.
+          }
         }
+      } catch {
+        // The edited text does not parse; the caller reports it.
       }
-    } catch {
-      // The edited text does not parse; the caller reports it.
     }
     const rendered = applyReplacements(edited, dynamicEdits)
     // Inserted after all offset-based edits (it has no position in the

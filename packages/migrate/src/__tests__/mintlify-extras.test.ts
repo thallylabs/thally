@@ -1,6 +1,6 @@
 /** Access gating, site-wide CSS/JS/font assets, and legacy config mapping for Mintlify sources. */
 
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, symlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -12,11 +12,28 @@ import type { MigrationBundle } from '../index.js'
 import { hydrateRemoteApiSpecs } from '../remote-api.js'
 import type { MigrationFetcher } from '../types.js'
 
-function site(files: Record<string, string | Buffer>, extra: { maxSourceFiles?: number } = {}): MigrationBundle {
+/** A file that starts with `head` and is `size` bytes long without writing multi-megabyte padding. */
+interface SparseFile { head?: string; size: number }
+
+function writeSiteFile(filePath: string, content: string | Buffer | SparseFile): void {
+  if (typeof content === 'string' || Buffer.isBuffer(content)) {
+    writeFileSync(filePath, content)
+    return
+  }
+  const descriptor = openSync(filePath, 'w')
+  try {
+    if (content.head) writeSync(descriptor, content.head)
+    ftruncateSync(descriptor, content.size)
+  } finally {
+    closeSync(descriptor)
+  }
+}
+
+function site(files: Record<string, string | Buffer | SparseFile>, extra: { maxSourceFiles?: number } = {}): MigrationBundle {
   const root = mkdtempSync(join(tmpdir(), 'thally-migrate-extras-'))
   for (const [name, content] of Object.entries(files)) {
     mkdirSync(dirname(join(root, name)), { recursive: true })
-    writeFileSync(join(root, name), content)
+    writeSiteFile(join(root, name), content)
   }
   return migrateRepository({ repositoryDir: root, sourceUrl: 'https://github.com/acme/docs', platform: 'mintlify', ...extra })
 }
@@ -254,7 +271,7 @@ describe('site-wide scripts, styles and fonts', () => {
     const bundle = site({
       'docs.json': JSON.stringify({ navigation: { pages: ['intro'] } }),
       'intro.mdx': page('Intro'),
-      'huge.js': Buffer.alloc(25_000_001),
+      'huge.js': { size: 25_000_001 },
     })
     expect(bundle.assets).toEqual([])
     expect(bundle.docsConfig.customScripts).toBeUndefined()
@@ -828,8 +845,7 @@ describe('gating bypass hardening', () => {
 
   // Pages above the repository size cap are never imported, so the gate prepass
   // must still classify them or a snippet reference would inline them.
-  const padding = 'x'.repeat(2_000_001)
-  const oversize = (frontmatter: string) => `---\n${frontmatter}---\n\nTOPSECRET\n${padding}\n`
+  const oversize = (frontmatter: string): SparseFile => ({ head: `---\n${frontmatter}---\n\nTOPSECRET\n`, size: 2_000_001 })
   const expectOversizedWithheld = (bundle: MigrationBundle) => {
     expect(JSON.stringify(bundle.pages).includes('TOPSECRET')).toBe(false)
     expect(bundle.pages.find((entry) => entry.id === 'host')!.body).toContain('Public text.')
@@ -876,18 +892,18 @@ describe('gating bypass hardening', () => {
   })
 
   it('withholds an oversized page whose frontmatter cannot be bounded or parsed', () => {
-    const unterminated = `---\ntitle: Private\n${'x: y\n'.repeat(20_000)}`
+    const unterminated = `---\ntitle: Private\nnote: ${'a'.repeat(70_000)}\n`
     const bundle = site({
       'docs.json': JSON.stringify({ navigation: { pages: ['host'] } }),
       'host.mdx': '---\ntitle: Host\n---\n\nPublic text.\n\n<Snippet file="/private.mdx" />\n',
-      'private.mdx': `${unterminated}groups: [admin]\nTOPSECRET\n${padding}`,
+      'private.mdx': { head: `${unterminated}groups: [admin]\nTOPSECRET\n`, size: 2_000_001 },
     })
     expect(JSON.stringify(bundle.pages).includes('TOPSECRET')).toBe(false)
     expect(codes(bundle, 'gated-page').some((warning) => /NOT inlined/.test(warning.message))).toBe(true)
   })
 
   // Fail closed: an oversized or unclassifiable file is never inlined, restricted or not.
-  const openBig = `---\ntitle: Big\n---\n\nBIGMARKER\n${padding}\n`
+  const openBig: SparseFile = { head: '---\ntitle: Big\n---\n\nBIGMARKER\n', size: 2_000_001 }
   const expectOversizedBlocked = (bundle: MigrationBundle, source = 'host.mdx') => {
     expect(JSON.stringify(bundle.pages).includes('BIGMARKER')).toBe(false)
     const host = bundle.pages.find((entry) => entry.id === 'host')!.body
@@ -899,7 +915,7 @@ describe('gating bypass hardening', () => {
     expect(codes(bundle, 'missing-page')).toHaveLength(0)
     expect(codes(bundle, 'gated-page').some((warning) => /NOT inlined/.test(warning.message))).toBe(false)
   }
-  const bigHost = (host: string, extra: Record<string, string> = {}) => site({
+  const bigHost = (host: string, extra: Record<string, string | SparseFile> = {}) => site({
     'docs.json': JSON.stringify({ navigation: { pages: ['host'] } }),
     'host.mdx': `---\ntitle: Host\n---\n\nPublic text.\n\n${host}\n`,
     'big.mdx': openBig,
@@ -957,7 +973,7 @@ describe('gating bypass hardening', () => {
   }, 90_000)
 
   it('blocks a small file whose frontmatter is not closed within the bounded read', () => {
-    const unterminated = `---\ntitle: Open\n${'x: y\n'.repeat(20_000)}UNPARSEABLEMARKER\n`
+    const unterminated = `---\ntitle: Open\nx: y\nx: y\nnote: ${'a'.repeat(70_000)}\nUNPARSEABLEMARKER\n`
     const bundle = site({
       'docs.json': JSON.stringify({ navigation: { pages: ['host'] } }),
       'host.mdx': '---\ntitle: Host\n---\n\nPublic text.\n\n<Snippet file="/open.mdx" />\n',
@@ -1253,11 +1269,14 @@ describe('custom stylesheet migration', () => {
 
 describe('assets used only by oversized withheld pages', () => {
   const png = Buffer.from('PNGDATA')
-  const bigGated = (padding: number) => `---\ntitle: Big\ngroups: [admin]\n---\n\n![o](/img/only.png)\n\n![s](/img/shared.png)\n${'x'.repeat(padding)}\n`
-  const build = (padding: number) => site({
+  const bigGated = (size: number): SparseFile => ({
+    head: '---\ntitle: Big\ngroups: [admin]\n---\n\n![o](/img/only.png)\n\n![s](/img/shared.png)\n',
+    size,
+  })
+  const build = (size: number) => site({
     'docs.json': JSON.stringify({ navigation: { pages: ['pub'] } }),
     'pub.mdx': '---\ntitle: Pub\n---\n\n![s](/img/shared.png)\n',
-    'big.mdx': bigGated(padding),
+    'big.mdx': bigGated(size),
     'img/only.png': png,
     'img/shared.png': png,
   })
@@ -2019,7 +2038,7 @@ describe('assets when the file budget dropped pages', () => {
       'img/secret.png': png,
     }
     // Without the restricted page, the snippet is the only restricted content.
-    const { 'private.mdx': _private, ...snippetOnly } = files
+    const snippetOnly = Object.fromEntries(Object.entries(files).filter(([key]) => key !== 'private.mdx'))
     for (const variant of [files, snippetOnly]) {
       for (let budget = 1; budget <= Object.keys(variant).length + 1; budget++) {
         const published = publicPaths(site(variant, { maxSourceFiles: budget }))

@@ -65,6 +65,38 @@ interface DescriptionNode {
 
 const descriptionParser = unified().use(remarkParse).use(remarkGfm).use(remarkMdx)
 
+// Consecutive migration passes inspect the same unchanged page text with the
+// same read-only remark+GFM+MDX parser. Keeping a small bounded LRU of parsed
+// trees avoids re-tokenizing large documents across passes while bounding memory.
+const MAX_MDX_AST_CACHE_ENTRIES = 16
+const MAX_MDX_AST_CACHE_CHARS = 8_000_000
+const mdxAstCache: Array<{ source: string; tree: unknown }> = []
+let mdxAstCacheChars = 0
+
+/** Parse `source` with the shared remark+GFM+MDX parser; callers must not mutate the returned AST. */
+export function parseMdxAst(source: string): unknown {
+  for (let index = mdxAstCache.length - 1; index >= 0; index--) {
+    if (mdxAstCache[index].source === source) {
+      const entry = mdxAstCache[index]
+      if (index !== mdxAstCache.length - 1) {
+        mdxAstCache.splice(index, 1)
+        mdxAstCache.push(entry)
+      }
+      return entry.tree
+    }
+  }
+  const tree = descriptionParser.parse(source)
+  if (source.length <= MAX_MDX_AST_CACHE_CHARS) {
+    mdxAstCache.push({ source, tree })
+    mdxAstCacheChars += source.length
+    while (mdxAstCache.length > MAX_MDX_AST_CACHE_ENTRIES || mdxAstCacheChars > MAX_MDX_AST_CACHE_CHARS) {
+      const evicted = mdxAstCache.shift()
+      if (evicted) mdxAstCacheChars -= evicted.source.length
+    }
+  }
+  return tree
+}
+
 /** `elements`, when given, leaves out every JSX element and what it holds, and is set once one is met. */
 function plainText(node: DescriptionNode & { name?: string | null }, elements?: { found: boolean }, skipNames?: ReadonlySet<string>): string {
   if (skipNames && (node.type === 'mdxJsxTextElement' || node.type === 'mdxJsxFlowElement') && skipNames.has(String(node.name).toLowerCase())) return ''
@@ -126,7 +158,7 @@ function firstParagraph(content: string): string {
   // description copy. Reading paragraph nodes also finds prose nested inside
   // accordions without leaking their closing tags into page metadata.
   try {
-    return findParagraph(descriptionParser.parse(content) as DescriptionNode)
+    return findParagraph(parseMdxAst(content) as DescriptionNode)
   } catch {
     // Unparseable source is already retained for the migration validator. An
     // empty generated description is safer than exposing source-code fragments.
@@ -597,7 +629,7 @@ function staticAttributeString(value: unknown): string | undefined {
  */
 function pageIdClaims(body: string): { free: (id: string, line: number) => boolean } {
   let tree: IdClaimNode
-  try { tree = descriptionParser.parse(body) as IdClaimNode } catch { return { free: () => false } }
+  try { tree = parseMdxAst(body) as IdClaimNode } catch { return { free: () => false } }
   const owners = new Map<string, { owner: string; shared: boolean }>()
   const headingLines = new Set<number>()
   let claims = 0
@@ -878,7 +910,7 @@ export function bindSnippetProps(body: string, properties: ReadonlyMap<string, s
   if ((properties.size === 0 && unset.size === 0) || (!body.includes('props') && ![...properties.keys(), ...unset].some((name) => body.includes(name)))) return body
   const isJsx = /<[A-Za-z][A-Za-z0-9]*/.test(body)
   let tree: unknown
-  try { tree = descriptionParser.parse(body) } catch { tree = undefined }
+  try { tree = parseMdxAst(body) } catch { tree = undefined }
   const edits: Array<SourceEdit> = []
   /** Where the snippet's expressions are: the text between is not code, and is bound by name. */
   const covered: Array<[number, number]> = []
@@ -1087,9 +1119,9 @@ function constantTemplate(node: EstreeNode | undefined): string | undefined {
  * behind) as the plain string it is: `src="/a/b.svg"`. A template that reads a variable stays as it is.
  */
 export function foldConstantTemplates(body: string): string {
-  if (!body.includes('`')) return body
+  if (!body.includes('`') || !body.includes('{')) return body
   let tree: MdxOffsetNode
-  try { tree = descriptionParser.parse(body) as MdxOffsetNode } catch { return body }
+  try { tree = parseMdxAst(body) as MdxOffsetNode } catch { return body }
   const edits: Array<SourceEdit> = []
   const attribute = (name: string, text: string, start: number, end: number): void => {
     edits.push({ start, end, value: /^[^"&<>{}\\\r\n]*$/.test(text) ? `${name}="${text}"` : `${name}={${JSON.stringify(text)}}` })
@@ -1123,7 +1155,7 @@ export function foldConstantTemplates(body: string): string {
 function leadingPageHeading(body: string): { title: string; start: number; end: number } | undefined {
   if (!/^ {0,3}(?:#(?:[ \t]|$)|=+[ \t\r]*$)/m.test(body)) return undefined
   try {
-    const root = descriptionParser.parse(body) as MdxOffsetNode
+    const root = parseMdxAst(body) as MdxOffsetNode
     const first = root.children?.find((node) => node.type !== 'mdxjsEsm' && node.type !== 'html'
       && !(node.type === 'mdxFlowExpression' && node.data?.estree?.body.length === 0))
     if (first?.type !== 'heading' || first.depth !== 1) return undefined
@@ -1494,10 +1526,11 @@ export function escapeFernLiteralBraces(raw: string): string {
   // handling, including a leading BOM and CRLF line endings, which a naive
   // `/^---\n/` guard misses and lets the frontmatter get parsed as MDX.
   const { front, body } = splitFrontmatterBlock(raw)
+  if (!body.includes('{')) return raw
 
   let root: MdxOffsetNode
   try {
-    root = descriptionParser.parse(body) as MdxOffsetNode
+    root = parseMdxAst(body) as MdxOffsetNode
   } catch {
     return raw
   }
@@ -1654,10 +1687,15 @@ export function replaceUnknownComponents(
   options: { onlyRenameLinkTag?: boolean; fernLinks?: boolean } = {},
 ): string {
   const { front, body } = splitFrontmatterBlock(raw)
+  if (options.onlyRenameLinkTag) {
+    if (!body.includes('<Link')) return raw
+  } else if (!/<[A-Z]/.test(body)) {
+    return raw
+  }
 
   let root: MdxOffsetNode
   try {
-    root = descriptionParser.parse(body) as MdxOffsetNode
+    root = parseMdxAst(body) as MdxOffsetNode
   } catch {
     return raw
   }
@@ -1994,7 +2032,7 @@ export function rewriteRelativeJsxHrefs(body: string, pagePath: string): string 
 function templateLiteralRanges(body: string): Array<[number, number]> | null {
   let tree: MdxOffsetNode
   try {
-    tree = descriptionParser.parse(body) as MdxOffsetNode
+    tree = parseMdxAst(body) as MdxOffsetNode
   } catch {
     return null
   }
@@ -2018,6 +2056,7 @@ function templateLiteralRanges(body: string): Array<[number, number]> | null {
  * Empty when the page still does not parse, for example with an HTML tag that is never closed.
  */
 export function esmTemplateLiteralRanges(body: string): Array<[number, number]> {
+  if (!body.includes('`')) return []
   const text = body.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, (frontmatter) => frontmatter.replace(/[^\r\n]/g, ' '))
   const direct = templateLiteralRanges(text)
   if (direct) return direct
@@ -3039,7 +3078,7 @@ export function removeUndefinedExpressions(body: string, warn?: (message: string
   }
   let tree: ExpressionNode
   try {
-    tree = descriptionParser.parse(body) as ExpressionNode
+    tree = parseMdxAst(body) as ExpressionNode
   } catch {
     return body
   }
@@ -3099,7 +3138,7 @@ export function separateBlockComponents(body: string): string {
   }
   let tree: FlowNode
   try {
-    tree = descriptionParser.parse(body) as FlowNode
+    tree = parseMdxAst(body) as FlowNode
   } catch {
     return body
   }
@@ -3135,7 +3174,7 @@ export function normalizeFlowParagraphContainers(body: string): string {
   }
   let tree: FlowNode
   try {
-    tree = descriptionParser.parse(body) as FlowNode
+    tree = parseMdxAst(body) as FlowNode
   } catch {
     return body
   }
@@ -3540,7 +3579,7 @@ function apiFrontmatter(
  */
 export function wrapPageContent(body: string): string | undefined {
   let nodes: Array<MdxOffsetNode>
-  try { nodes = (descriptionParser.parse(body) as MdxOffsetNode).children ?? [] } catch { return undefined }
+  try { nodes = (parseMdxAst(body) as MdxOffsetNode).children ?? [] } catch { return undefined }
   const first = nodes.findIndex((node) => node.type !== 'mdxjsEsm')
   const start = first < 0 ? undefined : nodes[first].position?.start.offset
   if (start === undefined || nodes.slice(first).some((node) => node.type === 'mdxjsEsm')) return undefined
